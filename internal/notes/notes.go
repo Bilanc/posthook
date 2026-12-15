@@ -27,8 +27,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -301,6 +304,158 @@ func MergeTracking(repoRoot string) error {
 		return err
 	}
 	return nil
+}
+
+// Preview makes a throwaway repository that holds the notes as a Fetch from
+// remote would leave them in repoRoot: the local notes ref with the remote's
+// notes merged into it, and the tracking ref. It is what a dry run reads, so
+// that it says what a real run would do without doing any of it: no ref of
+// repoRoot is created, moved or deleted, the notes refs least of all.
+//
+// The remote's notes are downloaded into repoRoot's object store, where
+// nothing points at them (as `git fetch --dry-run` downloads what it would
+// fetch). The throwaway repository borrows repoRoot's objects and has refs
+// of its own, and the merge is made there. Call discard when done with it.
+func Preview(repoRoot, remote string) (scratch string, discard func(), err error) {
+	if remote == "" {
+		remote = "origin"
+	}
+	if os.Getenv("GIT_DIR") != "" {
+		// With GIT_DIR set every git command works on that repository,
+		// wherever it is run: the merge meant for the throwaway one too.
+		return "", nil, errors.New("GIT_DIR is set, so the remote's notes cannot be read into a repository of their own; unset it, or pass --no-fetch")
+	}
+	tip, err := remoteTip(repoRoot, remote)
+	if err != nil {
+		logx.Debugf("notes: ls-remote %s: %v", remote, err)
+		return "", nil, err
+	}
+	if tip == "" {
+		// No notes on the remote. A fetch then leaves the tracking ref as
+		// it is, and that is what gets merged.
+		tip = gitx.Run(repoRoot, "rev-parse", "--verify", "--quiet", TrackingRef)
+	} else if have, _ := gitx.HasObject(repoRoot, tip); !have {
+		// --refmap= is what keeps this fetch from moving the tracking ref
+		// that a configured refspec (EnsureRefspec) maps the notes to.
+		if _, err := runTimed(repoRoot, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=", remote, paths.NotesRef); err != nil {
+			logx.Debugf("notes: fetch from %s: %v", remote, err)
+			return "", nil, err
+		}
+		if have, _ := gitx.HasObject(repoRoot, tip); !have {
+			return "", nil, fmt.Errorf("the notes on %s changed while they were read; run it again", remote)
+		}
+	}
+
+	scratch, err = os.MkdirTemp("", "posthook-notes-preview-")
+	if err != nil {
+		return "", nil, err
+	}
+	discard = func() { _ = os.RemoveAll(scratch) }
+	if err := borrowObjects(scratch, repoRoot); err != nil {
+		discard()
+		return "", nil, err
+	}
+	if local := gitx.Run(repoRoot, "rev-parse", "--verify", "--quiet", paths.NotesRef); local != "" {
+		_, err = runLocal(scratch, "update-ref", paths.NotesRef, local)
+	}
+	if err == nil && tip != "" {
+		_, err = runLocal(scratch, "update-ref", TrackingRef, tip)
+	}
+	if err == nil {
+		err = MergeTracking(scratch)
+	}
+	if err != nil {
+		discard()
+		return "", nil, err
+	}
+	return scratch, discard, nil
+}
+
+// remoteTip asks remote what its notes ref points at. Empty when it has no
+// notes yet.
+func remoteTip(repoRoot, remote string) (string, error) {
+	out, err := runTimed(repoRoot, "ls-remote", remote, paths.NotesRef)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		// The pattern also matches a ref that only ends in the name.
+		if sha, ref, ok := strings.Cut(strings.TrimSpace(line), "\t"); ok && ref == paths.NotesRef && objectNameRE.MatchString(sha) {
+			return sha, nil
+		}
+	}
+	return "", nil
+}
+
+// borrowObjects makes dir an empty repository that reads the objects of the
+// repository at repoRoot as well as its own (an alternate), and writes only
+// to its own.
+func borrowObjects(dir, repoRoot string) error {
+	objects := gitx.Run(repoRoot, "rev-parse", "--git-path", "objects")
+	if objects == "" {
+		return errors.New("not a git repository: " + repoRoot)
+	}
+	if !filepath.IsAbs(objects) {
+		objects = filepath.Join(repoRoot, objects)
+	}
+	if objects, _ = filepath.Abs(objects); strings.ContainsAny(objects, "\n") {
+		return errors.New("cannot borrow the objects of a repository with a line break in its path")
+	}
+	// No template: nobody's hooks belong in it. The same object names as the
+	// repository it borrows from, whatever new repositories get by default;
+	// a git too old to be told makes the only kind it knows.
+	format := gitx.Run(repoRoot, "rev-parse", "--show-object-format")
+	named := format == "sha1" || format == "sha256"
+	var err error
+	if named {
+		_, err = runLocal(dir, "init", "--quiet", "--template=", "--object-format="+format, ".")
+	}
+	if !named || err != nil {
+		_, err = runLocal(dir, "init", "--quiet", "--template=", ".")
+	}
+	if err != nil {
+		return err
+	}
+	info := filepath.Join(dir, ".git", "objects", "info")
+	if err := os.MkdirAll(info, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(info, "alternates"), []byte(filepath.ToSlash(objects)+"\n"), 0o644)
+}
+
+// Unpublished returns those of commits whose note in the local notes ref is
+// not the note the tracking ref has for them: it has none, or another one.
+// Right after a Fetch the tracking ref is what the remote has, and these are
+// the notes a push would bring it.
+func Unpublished(repoRoot string, commits []string) []string {
+	local := listNotes(repoRoot, paths.NotesRef)
+	if len(local) == 0 {
+		return nil
+	}
+	tracking := listNotes(repoRoot, TrackingRef)
+	var out []string
+	for _, sha := range commits {
+		if blob, ok := local[sha]; ok && tracking[sha] != blob {
+			out = append(out, sha)
+		}
+	}
+	return out
+}
+
+// listNotes returns the note of every commit that has one in ref, by commit.
+// Empty when the ref does not exist.
+func listNotes(repoRoot, ref string) map[string]string {
+	listed := map[string]string{}
+	out, err := gitx.Output(repoRoot, "notes", "--ref="+ref, "list")
+	if err != nil {
+		return listed
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if blob, commit, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
+			listed[commit] = blob
+		}
+	}
+	return listed
 }
 
 // reconcile settles, before a merge of two notes refs that have each moved,

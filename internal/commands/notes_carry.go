@@ -64,7 +64,15 @@ after a merge to the main branch:
 
 Without --commits it looks at the newest commits of HEAD that have no note.
 A commit that has a note is never touched, so running it again changes
-nothing.
+nothing. The one thing a later run does for a commit that has a note: when an
+earlier run wrote the note here and did not get it to the remote (--no-push,
+or a push that failed), the note is pushed.
+
+--dry-run shows what would be written and pushed, and changes no ref, here or
+on the remote: what it needs from the remote is downloaded with no ref
+pointing at it, and the notes are merged in a temporary repository.
+--no-fetch does not contact the remote at all: it works from the notes and
+commits already here, and pushes nothing.
 
 It needs no posthook install and no database, only git: a full clone (not a
 shallow one), and credentials that may push refs/notes/posthook. The original
@@ -82,9 +90,9 @@ commits of a branch that was deleted are fetched from the remote by name.`,
 	}
 	cmd.Flags().StringVar(&opts.commits, "commits", "", "Commits to look at: a range (A..B) or a revision (default: the newest commits of HEAD)")
 	cmd.Flags().IntVar(&opts.limit, "limit", carryDefaultLimit, "Look at no more than this many commits")
-	cmd.Flags().BoolVar(&opts.noFetch, "no-fetch", false, "Do not contact the remote for its notes or for missing commits")
-	cmd.Flags().BoolVar(&opts.noPush, "no-push", false, "Write the notes locally and do not push them")
-	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Show what would be written; write and push nothing")
+	cmd.Flags().BoolVar(&opts.noFetch, "no-fetch", false, "Do not contact the remote: use the notes and commits already here, and push nothing")
+	cmd.Flags().BoolVar(&opts.noPush, "no-push", false, "Write the notes locally and do not push them (a later run without it does)")
+	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Show what would be written and pushed; change no ref, here or on the remote")
 	return cmd
 }
 
@@ -95,11 +103,29 @@ var zeroLeftRE = regexp.MustCompile(`^0{7,}\.\.\.?`)
 // runNotesCarry is `posthook notes carry` for the repository at root. It
 // returns the commits it derived a note for, oldest first.
 func runNotesCarry(root string, opts carryOptions) ([]carriedCommit, error) {
-	if !opts.noFetch {
+	remote := opts.remote
+	if remote == "" {
+		remote = "origin"
+	}
+	// notesRoot is the repository the notes are read from. That is root,
+	// except in a dry run: there it is a throwaway repository that holds the
+	// notes as a fetch would leave them, so the preview says what a real run
+	// would do and no ref of root moves.
+	notesRoot := root
+	switch {
+	case opts.noFetch:
+	case opts.dryRun:
+		scratch, discard, err := notes.Preview(root, remote)
+		if err != nil {
+			return nil, fmt.Errorf("read attribution notes from %s: %w", remote, err)
+		}
+		defer discard()
+		notesRoot = scratch
+	default:
 		// The remote's notes are what there is to derive from, and they say
 		// which commits somebody has already written a note for.
-		if err := notes.Fetch(root, opts.remote); err != nil {
-			return nil, fmt.Errorf("fetch attribution notes from %s: %w", opts.remote, err)
+		if err := notes.Fetch(root, remote); err != nil {
+			return nil, fmt.Errorf("fetch attribution notes from %s: %w", remote, err)
 		}
 	}
 
@@ -114,13 +140,13 @@ func runNotesCarry(root string, opts carryOptions) ([]carriedCommit, error) {
 	if strings.HasPrefix(revision, "-") {
 		return nil, fmt.Errorf("--commits takes a range or a revision, not %q", opts.commits)
 	}
-	listed, err := gitx.Output(root, "rev-list", "--no-merges", fmt.Sprintf("--max-count=%d", limit), revision, "--")
+	listed, err := gitx.Output(root, "rev-list", "--reverse", "--no-merges", fmt.Sprintf("--max-count=%d", limit), revision, "--")
 	if err != nil {
 		return nil, fmt.Errorf("list the commits of %q: not a range or revision this clone has", revision)
 	}
-	commits := strings.Fields(string(listed))
+	commits := strings.Fields(string(listed)) // oldest first
 
-	index := carry.LoadIndex(root)
+	index := carry.LoadIndex(notesRoot)
 	if index.Len() == 0 {
 		logx.Info("no attribution notes here or on the remote yet: nothing to carry")
 		return nil, nil
@@ -128,8 +154,8 @@ func runNotesCarry(root string, opts carryOptions) ([]carriedCommit, error) {
 	boundary := carry.ShallowBoundary(root)
 	var targets []string
 	skipped := 0
-	for i := len(commits) - 1; i >= 0; i-- { // oldest first
-		switch sha := commits[i]; {
+	for _, sha := range commits {
+		switch {
 		case index.Has(sha):
 		case boundary[sha]:
 			skipped++
@@ -141,67 +167,89 @@ func runNotesCarry(root string, opts carryOptions) ([]carriedCommit, error) {
 		logx.Warnf("this is a shallow clone: %d commit(s) where it was cut are skipped, and nothing can be followed past them. "+
 			"Run in a full clone (GIT_DEPTH: 0 on GitLab CI, fetch-depth: 0 on GitHub Actions).", skipped)
 	}
-	if len(targets) == 0 {
-		logx.Infof("nothing to carry: none of the %d commit(s) looked at is without a note", len(commits))
-		return nil, nil
-	}
-
-	if !opts.noFetch {
-		if wanted := carry.Wanted(root, index, targets); len(wanted) > 0 {
-			if len(wanted) > carryMaxFetched {
-				wanted = wanted[:carryMaxFetched]
+	// A commit with a note is not derived for again, but a note that an
+	// earlier run derived here may not have reached the remote: that run was
+	// told not to push, or its push failed. Whether a note was written and
+	// whether it was published are two questions, and this is the second.
+	var waiting []string
+	if !opts.noFetch && !opts.noPush {
+		for _, sha := range notes.Unpublished(notesRoot, commits) {
+			if index.Note(sha).Derived() {
+				waiting = append(waiting, sha)
 			}
-			got := notes.FetchCommits(root, opts.remote, wanted)
-			logx.Debugf("notes carry: fetched %d of %d original commit(s) from %s", got, len(wanted), opts.remote)
 		}
 	}
 
-	derived := carry.Derive(root, index, targets)
 	var done []carriedCommit
-	for _, sha := range targets {
-		note := derived[sha]
-		if note == nil {
-			continue
-		}
-		body, err := note.Encode()
-		if err != nil {
-			return done, err
-		}
-		if !opts.dryRun {
-			if err := notes.Add(root, sha, body); err != nil {
-				return done, fmt.Errorf("write the note of %s: %w", shortSha(sha), err)
+	if len(targets) > 0 {
+		if !opts.noFetch {
+			if wanted := carry.Wanted(root, index, targets); len(wanted) > 0 {
+				if len(wanted) > carryMaxFetched {
+					wanted = wanted[:carryMaxFetched]
+				}
+				got := notes.FetchCommits(root, remote, wanted)
+				logx.Debugf("notes carry: fetched %d of %d original commit(s) from %s", got, len(wanted), remote)
 			}
 		}
-		done = append(done, carriedCommit{sha: sha, lines: note.Lines(), from: len(note.Carried)})
+		derived := carry.Derive(root, index, targets)
+		for _, sha := range targets {
+			note := derived[sha]
+			if note == nil {
+				continue
+			}
+			body, err := note.Encode()
+			if err != nil {
+				return done, err
+			}
+			if !opts.dryRun {
+				if err := notes.Add(root, sha, body); err != nil {
+					return done, fmt.Errorf("write the note of %s: %w", shortSha(sha), err)
+				}
+			}
+			done = append(done, carriedCommit{sha: sha, lines: note.Lines(), from: len(note.Carried)})
+		}
 	}
 
-	if len(done) == 0 {
-		logx.Infof("nothing to carry: none of the %d commit(s) without a note holds lines that a note credits", len(targets))
+	if len(done) == 0 && len(waiting) == 0 {
+		if len(targets) == 0 {
+			logx.Infof("nothing to carry: none of the %d commit(s) looked at is without a note", len(commits))
+		} else {
+			logx.Infof("nothing to carry: none of the %d commit(s) without a note holds lines that a note credits", len(targets))
+		}
 		return nil, nil
 	}
-	verb := "carried"
+	subject := func(sha string) string { return gitx.Run(root, "show", "-s", "--format=%s", sha) }
+	carried, publishing := "carried", "publishing"
 	if opts.dryRun {
-		verb = "would carry"
+		carried, publishing = "would carry", "would publish"
 	}
 	for _, c := range done {
-		subject := gitx.Run(root, "show", "-s", "--format=%s", c.sha)
-		fmt.Printf("%s %s  %d AI line(s) from %d commit(s)  %s\n", verb, shortSha(c.sha), c.lines, c.from, subject)
+		fmt.Printf("%s %s  %d AI line(s) from %d commit(s)  %s\n", carried, shortSha(c.sha), c.lines, c.from, subject(c.sha))
 	}
-	if opts.dryRun || opts.noPush {
+	for _, sha := range waiting {
+		fmt.Printf("%s %s  carried by an earlier run, not on %s yet  %s\n", publishing, shortSha(sha), remote, subject(sha))
+	}
+	switch {
+	case opts.dryRun, opts.noPush:
+		return done, nil
+	case opts.noFetch:
+		// A push starts by fetching the remote's notes, to merge them, and
+		// this run was told to stay off the remote.
+		logx.Infof("--no-fetch: the notes are written here and not pushed. Run it again without --no-fetch to push them to %s.", remote)
 		return done, nil
 	}
 
 	var pushErr error
 	for attempt := 0; attempt < carryPushAttempts; attempt++ {
-		if pushErr = notes.Push(root, opts.remote); pushErr == nil {
+		if pushErr = notes.Push(root, remote); pushErr == nil {
 			break
 		}
 	}
 	if pushErr != nil {
 		return done, fmt.Errorf("the notes are written here but could not be pushed to %s "+
-			"(the job's credentials must be allowed to push refs/notes/posthook): %w", opts.remote, pushErr)
+			"(the job's credentials must be allowed to push refs/notes/posthook); run it again to push them: %w", remote, pushErr)
 	}
-	logx.Infof("pushed refs/notes/posthook to %s", opts.remote)
+	logx.Infof("pushed refs/notes/posthook to %s", remote)
 	return done, nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -277,13 +278,21 @@ func TestNotesCarryWritesOnlyWhatItIsAskedTo(t *testing.T) {
 	squash := host.squashMerge("feature")
 	tip := blameGit(t, remote, "rev-parse", paths.NotesRef)
 
-	// --dry-run says what it would do and writes nothing anywhere.
+	// --dry-run says what it would do and writes nothing anywhere: the CI
+	// clone has no notes ref before it, and none after.
 	ci := ciClone(t, remote)
+	refs := allRefs(t, ci)
 	if done := carryIn(t, ci, carryOptions{dryRun: true}); len(done) != 1 || done[0].sha != squash {
 		t.Fatalf("a dry run reported %+v, want the squash commit", done)
 	}
 	if hasNote(ci, squash) || hasNote(remote, squash) {
 		t.Fatal("a dry run wrote a note")
+	}
+	if after := allRefs(t, ci); after != refs || notes.RefExists(ci, paths.NotesRef) || notes.RefExists(ci, notes.TrackingRef) {
+		t.Errorf("a dry run changed the refs of the clone:\n before:\n%s\n after:\n%s", refs, after)
+	}
+	if blameGit(t, remote, "rev-parse", paths.NotesRef) != tip {
+		t.Error("a dry run pushed")
 	}
 
 	// --no-push writes here and leaves the remote alone.
@@ -351,5 +360,224 @@ func TestNotesCarryWithoutTheOriginals(t *testing.T) {
 	}
 	if hasNote(remote, squash) {
 		t.Error("a note was written without the original commit")
+	}
+}
+
+// allRefs lists every ref of the repository and what it points at.
+func allRefs(t *testing.T, dir string) string {
+	t.Helper()
+	return blameGit(t, dir, "for-each-ref", "--format=%(refname) %(objectname)")
+}
+
+// squashOfAnAgentBranch sets up what the tests below start from: a branch
+// with an agent's commit, its note on the remote, and the squash commit the
+// host made of it. The host keeps the branch's commits.
+func squashOfAnAgentBranch(t *testing.T, name string) (remote, squash string) {
+	t.Helper()
+	home := blameHome(t)
+	repo, remote := blameRepo(t, home, name)
+	host := newGitHost(t, home, remote)
+	blameGit(t, repo, "checkout", "-q", "-b", "feature")
+	agentWrite(t, name+"-s1", repo, "f.txt", "one\ntwo\nthree\n")
+	commitRecorded(t, repo, "add f")
+	blameGit(t, repo, "push", "-q", "origin", "feature")
+	if err := notes.Push(repo, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	host.keepMergeRequest("feature", "1")
+	return remote, host.squashMerge("feature")
+}
+
+// A dry run in a clone that has notes of its own, and whose notes the
+// remote has moved past, moves neither notes ref. The case that matters
+// most: the clone holds a derived note nobody has seen, the remote a
+// recorded one for the same commit. A fetch replaces the local note with
+// the remote's; a preview must not.
+func TestNotesCarryDryRunMovesNoRef(t *testing.T) {
+	remote, squash := squashOfAnAgentBranch(t, "ci-dry")
+
+	// A developer's clone: the notes fetched and tracked, as posthook sets a
+	// repository up, and a note carried here that was never pushed.
+	dev := ciClone(t, remote)
+	if err := notes.Fetch(dev, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	notes.EnsureRefspec(dev, "origin")
+	if done := carryIn(t, dev, carryOptions{noPush: true}); len(done) != 1 || !derivedNote(t, dev, squash) {
+		t.Fatalf("test setup: carried %+v, want a derived note for the squash commit here", done)
+	}
+	// Meanwhile the remote gets a note for the same commit, a recorded one.
+	other := ciClone(t, remote)
+	if err := notes.Fetch(other, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	recorded := `{"v":2,"commit":"` + squash + `","files":{"f.txt":[{"lines":"1-3","agent":"claude-code","session":"recorded","ts":"2026-11-27T10:00:00Z"}]}}`
+	if err := notes.Add(other, squash, []byte(recorded)); err != nil {
+		t.Fatal(err)
+	}
+	if err := notes.Push(other, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	remoteTip := blameGit(t, remote, "rev-parse", paths.NotesRef)
+	if blameGit(t, dev, "rev-parse", notes.TrackingRef) == remoteTip {
+		t.Fatal("test setup: the clone already has the remote's new notes")
+	}
+
+	refs := allRefs(t, dev)
+	if done := carryIn(t, dev, carryOptions{dryRun: true}); len(done) != 0 {
+		t.Errorf("a dry run reported %+v for a commit that has a note here and on the remote", done)
+	}
+	if after := allRefs(t, dev); after != refs {
+		t.Errorf("a dry run changed the refs of the clone:\n before:\n%s\n after:\n%s", refs, after)
+	}
+	if !derivedNote(t, dev, squash) {
+		t.Error("a dry run replaced the local note")
+	}
+	if blameGit(t, remote, "rev-parse", paths.NotesRef) != remoteTip {
+		t.Error("a dry run pushed")
+	}
+
+	// The real run is what brings the remote's note in.
+	if done := carryIn(t, dev, carryOptions{}); len(done) != 0 {
+		t.Errorf("carried %+v for a commit that has a note", done)
+	}
+	if derivedNote(t, dev, squash) || readNote(t, dev, squash).Files["f.txt"][0].Session != "recorded" {
+		t.Error("the real run did not take the remote's recorded note")
+	}
+}
+
+// A note that was written here and never reached the remote is pushed by
+// the next run, without being written again: after --no-push, and after a
+// push the remote turned down.
+func TestNotesCarryPushesWhatAnEarlierRunLeftHere(t *testing.T) {
+	t.Run("after --no-push", func(t *testing.T) {
+		remote, squash := squashOfAnAgentBranch(t, "ci-later")
+		ci := ciClone(t, remote)
+		if done := carryIn(t, ci, carryOptions{noPush: true}); len(done) != 1 {
+			t.Fatalf("carried %+v, want the squash commit", done)
+		}
+		written := blameGit(t, ci, "notes", "--ref="+paths.NotesRef, "list", squash)
+		// Again with --no-push: still nothing to do, still nothing pushed.
+		if done := carryIn(t, ci, carryOptions{noPush: true}); len(done) != 0 || hasNote(remote, squash) {
+			t.Fatalf("a second --no-push run carried %+v, or pushed", done)
+		}
+		// A dry run says the note would be published, and publishes nothing.
+		if done := carryIn(t, ci, carryOptions{dryRun: true}); len(done) != 0 || hasNote(remote, squash) {
+			t.Fatalf("a dry run carried %+v, or pushed", done)
+		}
+
+		if done := carryIn(t, ci, carryOptions{}); len(done) != 0 {
+			t.Errorf("the next run derived %+v again", done)
+		}
+		if !hasNote(remote, squash) || !derivedNote(t, remote, squash) {
+			t.Fatal("the note written with --no-push was not pushed by the next run")
+		}
+		if got := blameGit(t, remote, "notes", "--ref="+paths.NotesRef, "list", squash); got != written {
+			t.Errorf("the note on the remote is %s, the one written here was %s", got, written)
+		}
+		// And once it is there, a run has nothing left to push.
+		tip := blameGit(t, remote, "rev-parse", paths.NotesRef)
+		if done := carryIn(t, ci, carryOptions{}); len(done) != 0 || blameGit(t, remote, "rev-parse", paths.NotesRef) != tip {
+			t.Errorf("a run after the push carried %+v or moved the remote's notes", done)
+		}
+	})
+
+	t.Run("after a push that was turned down", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the remote turns the push down with a shell hook")
+		}
+		remote, squash := squashOfAnAgentBranch(t, "ci-denied")
+		hook := filepath.Join(remote, "hooks", "pre-receive")
+		if err := os.MkdirAll(filepath.Dir(hook), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		deny := "#!/bin/sh\nwhile read old new ref; do\n\tif [ \"$ref\" = \"" + paths.NotesRef + "\" ]; then echo 'notes are closed' >&2; exit 1; fi\ndone\n"
+		if err := os.WriteFile(hook, []byte(deny), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ci := ciClone(t, remote)
+		done, err := runNotesCarry(ci, carryOptions{remote: "origin"})
+		if err == nil {
+			t.Fatal("test setup: the remote took the push")
+		}
+		if len(done) != 1 || !hasNote(ci, squash) || hasNote(remote, squash) {
+			t.Fatalf("after the push was turned down: carried %+v, note here %v, note on the remote %v",
+				done, hasNote(ci, squash), hasNote(remote, squash))
+		}
+
+		// The remote takes pushes again, and the job is run again.
+		if err := os.Remove(hook); err != nil {
+			t.Fatal(err)
+		}
+		if done := carryIn(t, ci, carryOptions{}); len(done) != 0 {
+			t.Errorf("the next run derived %+v again", done)
+		}
+		if !hasNote(remote, squash) || !derivedNote(t, remote, squash) {
+			t.Fatal("the note was not pushed by the run after the one whose push failed")
+		}
+	})
+}
+
+// --no-fetch keeps the run off the remote from start to end: nothing is
+// fetched and nothing is pushed, so it works where the remote cannot be
+// reached. The next run without it publishes what was written.
+func TestNotesCarryNoFetchStaysOffTheRemote(t *testing.T) {
+	remote, squash := squashOfAnAgentBranch(t, "ci-offline")
+
+	// A clone that has what there is to derive from: the notes, and the
+	// commits of the branch.
+	clone := ciClone(t, remote)
+	if err := notes.Fetch(clone, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	blameGit(t, clone, "fetch", "-q", "origin", "refs/merge-requests/1/head")
+	// The remote moves on, so a fetch would show: somebody pushes a note.
+	other := ciClone(t, remote)
+	if err := notes.Fetch(other, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	earlier := blameGit(t, other, "rev-parse", "HEAD~1")
+	if err := notes.Add(other, earlier, []byte(`{"v":2,"commit":"`+earlier+`","files":{"README.md":[{"lines":"1","agent":"claude-code","ts":"2026-11-27T10:00:00Z"}]}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := notes.Push(other, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	remoteTip := blameGit(t, remote, "rev-parse", paths.NotesRef)
+	tracking := blameGit(t, clone, "rev-parse", notes.TrackingRef)
+	if tracking == remoteTip {
+		t.Fatal("test setup: the clone already has the remote's new notes")
+	}
+
+	// Nowhere to go: a run that contacted the remote would fail.
+	url := blameGit(t, clone, "remote", "get-url", "origin")
+	blameGit(t, clone, "remote", "set-url", "origin", "file://"+filepath.Join(t.TempDir(), "gone.git"))
+	if _, err := runNotesCarry(clone, carryOptions{remote: "origin"}); err == nil {
+		t.Fatal("test setup: a run that fetches reached a remote that is not there")
+	}
+	if hasNote(clone, squash) {
+		t.Fatal("test setup: the run that could not fetch wrote a note")
+	}
+	done, err := runNotesCarry(clone, carryOptions{remote: "origin", noFetch: true})
+	if err != nil {
+		t.Fatalf("--no-fetch contacted the remote: %v", err)
+	}
+	if len(done) != 1 || done[0].sha != squash || !derivedNote(t, clone, squash) {
+		t.Fatalf("--no-fetch carried %+v, want the squash commit, written here", done)
+	}
+	blameGit(t, clone, "remote", "set-url", "origin", url)
+	if got := blameGit(t, clone, "rev-parse", notes.TrackingRef); got != tracking {
+		t.Error("--no-fetch moved the tracking ref")
+	}
+	if hasNote(remote, squash) || blameGit(t, remote, "rev-parse", paths.NotesRef) != remoteTip {
+		t.Error("--no-fetch pushed")
+	}
+
+	// Back in reach, without the flag: the note goes out.
+	if done := carryIn(t, clone, carryOptions{}); len(done) != 0 {
+		t.Errorf("the next run derived %+v again", done)
+	}
+	if !hasNote(remote, squash) || !derivedNote(t, remote, squash) {
+		t.Error("the note written with --no-fetch was not pushed by the next run")
 	}
 }
