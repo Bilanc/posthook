@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -62,12 +63,20 @@ func SpoolAgentEvent(agentSlug string) error {
 		return err
 	}
 	cwd, _ := os.Getwd()
-	return spool.Write(spool.Envelope{
+	env := spool.Envelope{
 		Agent:      agentSlug,
 		Cwd:        cwd,
 		ReceivedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		Payload:    raw,
-	})
+	}
+	if runtime.GOOS == "linux" {
+		env.WSLDistro = os.Getenv("WSL_DISTRO_NAME")
+	}
+	if answerSelfTest(env) {
+		return nil
+	}
+	captureHook(env)
+	return spool.Write(env)
 }
 
 // ProcessAgentEnvelope ingests one spooled agent event into the store. This is
@@ -124,6 +133,15 @@ func ProcessAgentEnvelope(env spool.Envelope) error {
 	// tool name is kept under copilot_tool_name.
 	if agentSlug == copilotAgentSlug {
 		payload = normalizeCopilotPayload(payload)
+		// Copilot in an editor on Windows, working in a project inside this
+		// WSL distribution, names files the Windows way (wsl.go).
+		if wslEnv, ok := wslEnvFor(env); ok && translateWindowsPaths(payload, wslEnv) {
+			logx.Debugf("ingest --agent %s: translated Windows paths (cwd %v)", agentSlug, payload[windowsCwdKey])
+			if isForwardedRepeat(payload, env.ReceivedAt) {
+				logx.Debugf("ingest --agent %s: dropping the second delivery of a forwarded event", agentSlug)
+				return nil
+			}
+		}
 		if normalized, err := json.Marshal(payload); err == nil {
 			raw = normalized
 		}

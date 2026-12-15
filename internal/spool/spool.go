@@ -40,6 +40,11 @@ type Envelope struct {
 	Cwd        string `json:"cwd"`
 	ReceivedAt string `json:"received_at"`
 	Payload    []byte `json:"payload"`
+	// WSLDistro is the WSL distribution the hook ran in (WSL_DISTRO_NAME),
+	// empty anywhere else. The worker that ingests the event may not have
+	// that variable, and it is what tells a path under
+	// \\wsl.localhost\<distro>\ that is ours from one that is not.
+	WSLDistro string `json:"wsl_distro,omitempty"`
 }
 
 // Dir is the spool directory (~/.posthook/spool).
