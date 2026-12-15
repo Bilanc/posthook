@@ -73,7 +73,7 @@ posthook dash                   # open the web dashboard (needs Node >=24)
 | **Claude Code** | hooks in `~/.claude/settings.json` (`PostToolUse`, `Stop`, `UserPromptSubmit`) | every edit/tool call (inputs, not tool output — see [Privacy](#privacy)), session end, model. What a shell command changes is line-attributed too, whether the command spells the text out (a heredoc) or a script writes it. The prompt hook only marks the start of a turn; its prompt text is not stored (prompts are read from the transcript at `Stop`). |
 | **Cursor** | hooks in `~/.cursor/hooks.json` (`postToolUse`, `beforeSubmitPrompt`, `afterFileEdit`) | every tool call + prompt submission |
 | **Codex CLI** | inline hooks in `~/.codex/config.toml` (`PostToolUse`, `Stop`) + `features.hooks = true` | every tool call + session end |
-| **GitHub Copilot** (CLI + VS Code Copilot sessions) | own file `~/.copilot/hooks/posthook.json` (`PostToolUse`, `Stop`) | every tool call + end of every turn; model, tokens and prompts from the CLI's session transcript |
+| **GitHub Copilot** (CLI + VS Code Copilot sessions) | own file `~/.copilot/hooks/posthook.json` (`PostToolUse`, `Stop`). For an editor on Windows working in a WSL project, see [below](#an-editor-on-windows-a-project-in-wsl). | every tool call + end of every turn; model, tokens and prompts from the CLI's session transcript |
 | **Pi** ([pi.dev](https://pi.dev)) | own extension `~/.pi/agent/extensions/posthook.ts` (or under `PI_CODING_AGENT_DIR`), subscribed to Pi's `before_agent_start`, `tool_result` and `agent_settled` events | every tool call (name and arguments, never output; an `edit` also passes the whole-line patch Pi computed and the file as it was before, so its lines are counted and placed exactly; like Claude Code's patch and original file, neither is ever stored. `edit`/`write`/`read`/`bash` are stored as `Edit`/`MultiEdit`/`Write`/`Read`/`Bash`, Pi's name under `pi_tool_name`) + start and end of every turn; model, tokens and prompts from the Pi session file. The prompt event carries no prompt text. |
 | **Devin** (cloud agent) | Devin hooks (`PostToolUse`, `UserPromptSubmit`, `Stop`) calling `posthook ingest --agent devin`, installed via the [`plugins/devin`](plugins/devin) Devin plugin or `.devin/hooks.v1.json`; binary installed by the Devin blueprint. See the [docs](https://docs.bilanc.co/posthook/cloud-agents). | every tool call + prompt submission, with line ranges for `edit`/`write` |
 | **Git (shadow)** | `~/.local/bin/git` symlink → posthook binary, intercepts every git command on every repo | every successful `git commit` and `git clone`. After a successful `git push` it also pushes `refs/notes/posthook`; after `fetch`/`pull`/`clone` it merges teammates' notes in. All other git commands pass through with zero overhead. |
@@ -84,6 +84,31 @@ Agent hooks fire on the critical path of every tool call, so they do the bare mi
 The worker also looks at the repository after every shell tool call and every prompt, once it has caught up with the queue. Most looks are one `git status`, which says which files changed. When some did, the look reads those files and asks git for the version each is compared with (one `git cat-file`, and a `git ls-tree` when a file is new). Every one of these git calls is made with `--no-optional-locks`, so a look never takes git's index lock and cannot make your own git command fail, and is time-boxed at two seconds. That is how an edit made by a script is found (see [Edits no hook describes](#edits-no-hook-describes)).
 
 For Claude Code, the `Stop` hook parses the session transcript at `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl` to backfill the model name and session timespan. For GitHub Copilot it reads the Copilot CLI session stream at `~/.copilot/session-state/<session-id>/events.jsonl` (model as resolved by Auto mode, per-call token usage, typed prompts) or, for a VS Code Copilot session, the transcript under VS Code's `workspaceStorage/<hash>/GitHub.copilot-chat/transcripts/` (span and prompts only: VS Code records neither model nor usage). For Pi it reads the session file Pi writes under `~/.pi/agent/sessions/` (the path arrives with the event): model, per-call token usage and typed prompts. For every agent, when a `PostToolUse` event arrives for an `Edit`/`Write`/`MultiEdit` (or Copilot's and Codex's `apply_patch`), posthook reads the post-edit file and records the exact line range the AI wrote.
+
+### An editor on Windows, a project in WSL
+
+posthook is installed inside the WSL distribution, next to git and your repositories. An editor on Windows that opens such a project through `\\wsl.localhost\<distro>\…` (a JetBrains IDE, or VS Code without the WSL extension) runs its Copilot agent on the Windows side. That agent never reads `~/.copilot/hooks` inside the distribution, so by itself its edits go unrecorded and the commits made from them show no AI lines.
+
+`posthook wsl-hooks`, run inside WSL, writes a hook on the Windows side whose command hands each event to posthook in the distribution:
+
+```
+wsl.exe -d <distro> -u <user> -e <path to posthook> ingest --agent github-copilot
+```
+
+The event names files the Windows way (`\\wsl.localhost\Ubuntu\home\me\app\a.php`, `C:\Users\me\…`). Before anything is stored those paths are rewritten to the paths the same files have inside the distribution (`/home/me/app/a.php`, `/mnt/c/Users/me/…`), so the edit lands on the repository the commit is recorded in. A path into another distribution, or onto a network share, is left as it is and matches nothing.
+
+The hook can go in two places, because editors do not all read the same one:
+
+- `posthook wsl-hooks` writes `%USERPROFILE%\.copilot\hooks\posthook-wsl.json`, the Windows user's hook directory. `posthook init` does this by itself when it finds Copilot on the Windows side.
+- `posthook wsl-hooks --repo <path>` writes `<repo>/.github/hooks/posthook.json`, the place GitHub documents for JetBrains IDEs. The file names this machine's distribution, user and binary, so it is added to the repository's `.git/info/exclude` and never offered for commit. A repository that already commits a file of that name is left alone.
+
+Both can be installed at once: an editor that reads both runs both for every tool call, and the second delivery of an event is dropped. Restart the editor afterwards, since hooks are read when it starts.
+
+`posthook wsl-hooks --test` (with `--repo <path>` for a repository's file) runs the installed hook from Windows PowerShell, the way an agent on Windows does, with a marked event, and checks that it reaches posthook in the distribution byte for byte. It cannot show that the editor fires the hook: for that, make one edit with Copilot and look at `posthook status`. `posthook wsl-hooks --remove` takes the hook out again.
+
+Two events are registered, `postToolUse` (the edits) and `userPromptSubmitted` (the typed prompt). Agent hooks in JetBrains IDEs are a GitHub public preview: they need a current Copilot plugin, and on Copilot Business or Enterprise an administrator has to allow "Editor preview features". JetBrains sends no end-of-turn event, so the model and token counts a transcript would supply are not filled in for those sessions.
+
+To see exactly what an agent sends, `touch ~/.posthook/capture-hooks`: every hook delivery is then also appended, untouched, to `~/.posthook/hook-capture.jsonl` until you delete the first file. The capture holds whatever the agent sent, your code included, and never leaves the machine.
 
 ### How attribution works
 
@@ -164,6 +189,7 @@ Posthook records the path to the real git binary in `~/.posthook/git-path` at in
 - `posthook service install|uninstall|status` — manage a background daemon (launchd on macOS, systemd `--user` on Linux) that runs `posthook sync --loop` so a connected machine keeps flushing across reboots. The team installer sets this up automatically.
 - `posthook update` — update posthook to the latest release by re-running the official installer (the same as installing from curl again): downloads the latest binary for your OS/arch (sha256 verified), refreshes the dashboard bundle, and re-runs `posthook init`. Your local database and cloud-sync config are left untouched. `--version X.Y.Z` pins a specific release.
 - `posthook track <repo-path>` — install the fallback per-repo `post-commit` hook for an existing repo.
+- `posthook wsl-hooks [--repo <path>] [--test] [--remove]` — inside WSL, forward GitHub Copilot hooks from an editor on Windows into the distribution. See [An editor on Windows, a project in WSL](#an-editor-on-windows-a-project-in-wsl). `--windows-home <dir>` names the Windows profile directory when it cannot be detected, `--bin <path>` the posthook binary to forward to.
 - `posthook uninstall` — remove posthook from this machine completely, so a later install starts from scratch: stops the sync daemon, dashboard and worker; strips posthook's entries from the Claude Code / Cursor / Codex / Copilot configs (your own hooks stay) and deletes its Pi extension; drains queued events and, if cloud sync is on, flushes once more; cleans every repo it knows about (post-commit hook, notes refspec, the local `refs/notes/posthook` and `refs/notes/posthook-remote` refs — notes already on the remote are never touched); removes the git shadow and `init.templateDir`; deletes `~/.posthook` and the binary. If that final flush fails, the database, `config.json` and queued events are kept and the binary stays so you can retry; `--keep-data` finishes regardless. `--dry-run` lists what it would remove without touching anything, `--keep-data` keeps the database and `config.json`, `--yes` skips the prompt.
 - `posthook install-shadow` / `posthook uninstall-shadow` — manage the `git` symlink directly.
 - `posthook ingest …` — read an agent or git payload from stdin. Called by the hooks; you won't run it by hand. Agent events are spooled and drained asynchronously; git commits are recorded synchronously.
@@ -190,6 +216,9 @@ Posthook records the path to the real git binary in `~/.posthook/git-path` at in
 | `~/.posthook/git-template/hooks/post-commit` | Fallback hook copied into every new repo by `git init`. |
 | `~/.claude/settings.json` · `~/.cursor/hooks.json` · `~/.codex/config.toml` | Agent hook entries — **merged alongside your existing hooks**, never clobbered. |
 | `~/.copilot/hooks/posthook.json` | Posthook's own Copilot hook file (Copilot loads every `*.json` in that directory, so nothing of yours is edited). |
+| `%USERPROFILE%\.copilot\hooks\posthook-wsl.json` | WSL only: the Windows-side Copilot hook that forwards into the distribution (`posthook wsl-hooks`). |
+| `<repo>/.github/hooks/posthook.json` | WSL only, and only where you ran `posthook wsl-hooks --repo`: the same forwarding hook for editors that read hooks from the repository. Kept out of git through `.git/info/exclude`. |
+| `~/.posthook/capture-hooks` / `hook-capture.jsonl` | The switch file you create to record raw hook deliveries, and the recording. Neither exists unless you create the first. |
 | `~/.pi/agent/extensions/posthook.ts` | Posthook's own Pi extension (Pi loads every `*.ts` in that directory; `PI_CODING_AGENT_DIR` moves it). A `posthook.ts` posthook did not write is never replaced or deleted. |
 | `~/.gitconfig` (`init.templateDir`) | Points git at the template dir above. |
 | Each tracked repo's `refs/notes/posthook` | Line-attribution metadata (no prompt text). Pushed after every `git push` and merged in after every `fetch`/`pull`/`clone`, so blame works after a clone. Remote notes land in `refs/notes/posthook-remote` first and are merged from there. |
@@ -203,6 +232,7 @@ All installers are idempotent and preserve pre-existing user hooks. Re-running `
 ### Environment variables
 
 - `POSTHOOK_BIN` — override the binary path written into hook configs (useful for dev installs).
+- `POSTHOOK_WINDOWS_HOME` — inside WSL, the Windows user's profile directory (`C:\Users\me` or `/mnt/c/Users/me`) for `posthook init` and `posthook wsl-hooks`, when asking Windows for it does not work (interop turned off).
 - `POSTHOOK_DEBUG=1` — verbose stderr logging from every command.
 - `POSTHOOK_NOTES_SYNC=0` — stop the git shadow pushing and fetching `refs/notes/posthook`. Attribution then stays local unless you run `posthook notes push` yourself.
 - `POSTHOOK_BYPASS=1` — make the git shadow pass straight through. Used internally to prevent recursion; useful manually to run a one-off command under plain-git semantics without uninstalling the shadow.
@@ -326,6 +356,7 @@ install.sh                       Network installer: downloads the release binary
 - **A rewrite made in another checkout is credited from the record of its original.** Edits added to it in the second checkout are not credited, and in a repository with no remote the two checkouts are not matched at all.
 - **A commit made and pushed entirely outside the shadow is not recorded** unless an agent turn ends in that repository between the commit and the push. See "Commits posthook did not see being made" above.
 - **`MultiEdit` with identical replacement strings** attributes both edits to the first match.
+- **JetBrains IDEs are covered only for a Windows editor working in a WSL project.** GitHub documents hooks for JetBrains only in a repository's `.github/hooks/`, and posthook writes that file only through `posthook wsl-hooks --repo`.
 - **Windows isn't supported yet.** The shadow relies on Unix symlinks and POSIX signal numbers.
 
 ## Building from source
