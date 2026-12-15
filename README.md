@@ -334,6 +334,7 @@ internal/
   config/                        ~/.posthook/config.json (cloud-sync settings) + env overrides
   logx/                          POSTHOOK_DEBUG-gated stderr logger
   atomicfs/                      Atomic file write (temp + rename)
+  testenv/                       Throwaway home directory for a package's tests
   gitx/                          findRepoRoot, relPathInRepo, Canonicalize, BypassEnv
   lineranges/                    Pure line-range extractor for Edit/Write/MultiEdit/apply_patch
   transcript/                    Claude Code / Codex / Copilot / Pi transcript parser + prompt extraction
@@ -399,6 +400,8 @@ cd dash && npm ci && npm run build
 ## Contributing
 
 Issues and pull requests are welcome. The CLI has no runtime dependencies beyond a Go toolchain, so `go build ./...` and `go test ./...` are all you need to get going. Each `internal/` package is small and single-purpose — the line-range extractor, installers, and transcript parser are all pure and unit-tested, which is the easiest place to start.
+
+The tests are safe to run on a machine that has posthook installed. A posthook install gives every new git repository a hook that reports to `~/.posthook`, and a test that reached it would record its scratch repositories in your own database. So each package whose tests run git or read `~/.posthook` starts them from `testenv.Run` in a `TestMain` (see any `main_test.go`), which gives them a throwaway home directory. A new test package that does either needs the same.
 
 Things to avoid while developing:
 
