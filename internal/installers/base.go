@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	"github.com/bilanc/posthook/internal/atomicfs"
-	"github.com/bilanc/posthook/internal/paths"
 )
 
 type Result struct {
@@ -54,16 +53,6 @@ func WriteJSONAtomic(path string, value any) error {
 		return err
 	}
 	return atomicfs.Write(path, append(data, '\n'), 0o644)
-}
-
-// IsPosthookCommand reports whether a hook command is one of ours (matches
-// the posthook marker plus the agent slug, regardless of binary location).
-func IsPosthookCommand(cmd, agentSlug string) bool {
-	return strings.Contains(cmd, paths.PosthookMarker) && strings.Contains(cmd, agentSlug)
-}
-
-func PosthookCommandFor(binaryPath, agentSlug string) string {
-	return fmt.Sprintf("%s ingest --agent %s", binaryPath, agentSlug)
 }
 
 // DetectBinaryPath returns POSTHOOK_BIN if set, else os.Executable().

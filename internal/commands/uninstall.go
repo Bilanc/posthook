@@ -163,7 +163,7 @@ func gatherUninstallPlan(keepData bool) uninstallPlan {
 		{name: "GitHub Copilot", path: paths.CopilotHooksPath(), uninstall: installers.UninstallCopilotHooks},
 		{name: "Pi", path: paths.PiExtensionPath(), uninstall: installers.UninstallPiExtension, installed: installers.PiExtensionInstalled},
 	} {
-		installed := fileContains(a.path, paths.PosthookMarker)
+		installed := fileMentionsIngest(a.path)
 		if a.installed != nil {
 			installed = a.installed()
 		}
@@ -640,12 +640,14 @@ func confirmOnTTY(prompt string) (bool, error) {
 	return answer == "y" || answer == "yes", nil
 }
 
-func fileContains(path, needle string) bool {
+// fileMentionsIngest reports whether the file at path carries posthook's
+// ingest command.
+func fileMentionsIngest(path string) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false
 	}
-	return strings.Contains(string(data), needle)
+	return paths.MentionsIngestCommand(string(data))
 }
 
 // dirSize sums the regular files under dir. Best-effort: unreadable entries

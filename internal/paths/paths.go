@@ -3,6 +3,7 @@ package paths
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
@@ -15,6 +16,18 @@ const (
 	// remote.origin so attribution travels with the code.
 	NotesRef = "refs/notes/posthook"
 )
+
+// ingestCommand matches posthook's ingest command however the binary path
+// was written: bare or quoted, with or without .exe, and inside a JSON or TOML
+// string, where the closing quote is escaped.
+var ingestCommand = regexp.MustCompile(`(?i)posthook(?:\.exe)?(?:\\?["'])?\s+ingest\b`)
+
+// MentionsIngestCommand reports whether s holds posthook's ingest command, a
+// hook command line or the text of a config file that carries one.
+// PosthookMarker alone misses a quoted path and posthook.exe on Windows.
+func MentionsIngestCommand(s string) bool {
+	return ingestCommand.MatchString(s)
+}
 
 func Home() string {
 	h, err := os.UserHomeDir()

@@ -38,7 +38,7 @@ func InstallCursorHooks(binaryPath string) (Result, error) {
 	}
 	beforeJSON, _ := json.Marshal(before)
 	after := cloneJSON(before)
-	desiredCmd := PosthookCommandFor(binaryPath, cursorAgentSlug)
+	desiredCmd := powerShellAgentCommand(binaryPath, cursorAgentSlug)
 
 	if _, ok := after["version"]; !ok {
 		after["version"] = 1

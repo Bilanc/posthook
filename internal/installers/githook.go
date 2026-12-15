@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/bilanc/posthook/internal/atomicfs"
@@ -28,6 +29,14 @@ func isPosthookHook(content string) bool {
 }
 
 func hookScript(binaryPath string) string {
+	return hookScriptFor(binaryPath, runtime.GOOS)
+}
+
+// hookScriptFor writes the hook for goos. Git runs hooks with sh on every
+// system, Git for Windows included, so the binary path is always
+// double-quoted for sh; on Windows it is written with forward slashes.
+func hookScriptFor(binaryPath, goos string) string {
+	bin := shDoubleQuote(slashPath(binaryPath, goos))
 	// Fallback mode (no git shadow) can only observe commits, so the hook
 	// configures the notes fetch refspec here: an ordinary `git fetch` then
 	// brings teammates' notes down into the tracking ref, and `posthook
@@ -36,8 +45,8 @@ func hookScript(binaryPath string) string {
 	return "#!/bin/sh\n" +
 		hookMarker + "\n" +
 		"# Captures commit metadata after every successful commit. Safe to fail silently.\n" +
-		`"` + binaryPath + `" ingest --kind git-commit --repo-root "$(git rev-parse --show-toplevel)" --sha "$(git rev-parse HEAD)" >/dev/null 2>&1 || true` + "\n" +
-		`"` + binaryPath + `" notes configure "$(git rev-parse --show-toplevel)" >/dev/null 2>&1 || true` + "\n"
+		bin + ` ingest --kind git-commit --repo-root "$(git rev-parse --show-toplevel)" --sha "$(git rev-parse HEAD)" >/dev/null 2>&1 || true` + "\n" +
+		bin + ` notes configure "$(git rev-parse --show-toplevel)" >/dev/null 2>&1 || true` + "\n"
 }
 
 // ConfigureNotesTransport installs posthook's notes fetch refspec on origin

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/bilanc/posthook/internal/paths"
 )
@@ -58,7 +59,6 @@ func InstallCopilotHooks(binaryPath string) (Result, error) {
 	}
 	beforeJSON, _ := json.Marshal(before)
 	after := cloneJSON(before)
-	desiredCmd := PosthookCommandFor(binaryPath, copilotAgentSlug)
 
 	// Copilot rejects the whole file on a bad or missing version.
 	if _, ok := after["version"]; !ok {
@@ -76,13 +76,13 @@ func InstallCopilotHooks(binaryPath string) (Result, error) {
 					continue // duplicate copy of our command
 				}
 				placed = true
-				kept = append(kept, copilotHookEntry(desiredCmd)) // refresh in place (binary may have moved)
+				kept = append(kept, copilotHookEntry(binaryPath, runtime.GOOS)) // refresh in place (binary may have moved)
 				continue
 			}
 			kept = append(kept, h)
 		}
 		if !placed {
-			kept = append(kept, copilotHookEntry(desiredCmd))
+			kept = append(kept, copilotHookEntry(binaryPath, runtime.GOOS))
 		}
 		hooksObj[hookType] = kept
 	}
@@ -110,13 +110,20 @@ func InstallCopilotHooks(binaryPath string) (Result, error) {
 }
 
 // copilotHookEntry is one command hook. "command" is Copilot's cross-platform
-// field: it is copied to both bash and powershell when those are absent.
-func copilotHookEntry(cmd string) map[string]any {
-	return map[string]any{
+// field: it is copied to both bash and powershell when those are absent. That
+// copy breaks under PowerShell once the path is quoted, since PowerShell reads
+// a leading quoted string as a value rather than a command, so on Windows the
+// entry carries its own powershell line.
+func copilotHookEntry(binaryPath, goos string) map[string]any {
+	entry := map[string]any{
 		"type":       "command",
-		"command":    cmd,
+		"command":    hookCommand(binaryPath, copilotAgentSlug, goos),
 		"timeoutSec": copilotHookTimeoutSec,
 	}
+	if goos == "windows" {
+		entry["powershell"] = powerShellCommand(binaryPath, copilotAgentSlug, goos)
+	}
+	return entry
 }
 
 // isPosthookCopilotEntry recognises our entry whichever command field a
