@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -155,7 +156,7 @@ func runIdentitySetup() error {
 
 	detEmail, detName := globalGitIdentity()
 
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	tty, err := openTerminal()
 	if err != nil {
 		// Non-interactive and no env override. Don't persist the unconfirmed git
 		// email — sessions still fall back to it at ingest time — just say how
@@ -175,9 +176,10 @@ func runIdentitySetup() error {
 	return persistIdentity(disk, email, name)
 }
 
-// promptIdentity runs the confirm-or-type flow on the controlling terminal.
-// Returns ("", "") if the user can't produce a valid email in a few tries.
-func promptIdentity(tty *os.File, detEmail, detName string) (string, string) {
+// promptIdentity runs the confirm-or-type flow on the terminal (the console
+// on Windows). Returns ("", "") if the user can't produce a valid email in a
+// few tries.
+func promptIdentity(tty io.ReadWriter, detEmail, detName string) (string, string) {
 	r := bufio.NewReader(tty)
 
 	email := ""

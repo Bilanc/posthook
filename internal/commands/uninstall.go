@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -626,18 +627,24 @@ func removeAllExcept(dir string, keep map[string]bool) error {
 	return nil
 }
 
-// confirmOnTTY asks a yes/no question on the controlling terminal, so it
-// works even when stdin is a pipe. Without a terminal it errors rather than
-// guessing — the caller should be re-run with --yes.
+// confirmOnTTY asks a yes/no question on the terminal (the console on
+// Windows), so it works even when stdin is a pipe. Without a terminal it
+// errors rather than guessing — the caller should be re-run with --yes.
 func confirmOnTTY(prompt string) (bool, error) {
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	tty, err := openTerminal()
 	if err != nil {
 		return false, errors.New("no terminal to confirm on — re-run with --yes to skip the prompt, or --dry-run to only list")
 	}
 	defer tty.Close()
-	fmt.Fprint(tty, prompt)
-	answer := strings.ToLower(readLine(bufio.NewReader(tty)))
-	return answer == "y" || answer == "yes", nil
+	return confirm(tty, prompt), nil
+}
+
+// confirm writes prompt to rw and reports whether the line read back is y or
+// yes, in any case. Anything else, an empty line or no line at all is no.
+func confirm(rw io.ReadWriter, prompt string) bool {
+	fmt.Fprint(rw, prompt)
+	answer := strings.ToLower(readLine(bufio.NewReader(rw)))
+	return answer == "y" || answer == "yes"
 }
 
 // fileMentionsIngest reports whether the file at path carries posthook's
