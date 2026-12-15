@@ -1,9 +1,7 @@
 package commands
 
 import (
-	"bytes"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,13 +9,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/bilanc/posthook/internal/carry"
 	"github.com/bilanc/posthook/internal/gitx"
 	"github.com/bilanc/posthook/internal/logx"
-	"github.com/bilanc/posthook/internal/notes"
-	"github.com/bilanc/posthook/internal/paths"
 	"github.com/bilanc/posthook/internal/store"
 	"github.com/bilanc/posthook/internal/transcript"
 
@@ -227,55 +225,41 @@ func parsePorcelain(out string) []blameLine {
 	return result
 }
 
-type noteEntry struct {
-	Lines   string `json:"lines"`
-	Agent   string `json:"agent,omitempty"`
-	Session string `json:"session,omitempty"`
-	Model   string `json:"model,omitempty"`
-	TS      string `json:"ts,omitempty"`
-}
-type noteBody struct {
-	V      int                    `json:"v"`
-	Commit string                 `json:"commit"`
-	Files  map[string][]noteEntry `json:"files"`
-}
+// The body of an attribution note, as internal/carry reads and derives it.
+type (
+	noteEntry = carry.Entry
+	noteBody  = carry.Note
+)
 
-// readNoteForCommit reads the attribution note for sha, first from the
-// local notes ref and then from the tracking ref that plain `git fetch`
-// populates — so blame works right after a fetch even before the shadow (or
-// `posthook notes fetch`) has merged the two.
-func readNoteForCommit(repoRoot, sha string) *noteBody {
-	for _, ref := range []string{paths.NotesRef, notes.TrackingRef} {
-		cmd := exec.Command("git", "notes", "--ref="+ref, "show", sha)
-		cmd.Dir = repoRoot
-		cmd.Env = gitx.BypassEnv()
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		if err := cmd.Run(); err != nil {
+// noteRows turns a note's entries for one file into candidate ranges of the
+// commit the note is on.
+func noteRows(sha string, entries []noteEntry) []rangeRow {
+	var rows []rangeRow
+	for _, entry := range entries {
+		s, e, ok := carry.ParseRange(entry.Lines)
+		if !ok {
 			continue
 		}
-		var n noteBody
-		if err := json.Unmarshal(out.Bytes(), &n); err != nil {
-			continue
+		r := rangeRow{
+			eventID:   fmt.Sprintf("note:%s:%s:%d-%d", sha, entry.Session, s, e),
+			agentSlug: entry.Agent,
+			eventTS:   entry.TS,
+			startLine: s,
+			endLine:   e,
+			commitSHA: sql.NullString{String: sha, Valid: true},
 		}
-		return &n
+		if entry.Session != "" {
+			r.sessionID = sql.NullString{String: entry.Session, Valid: true}
+		}
+		if entry.Model != "" {
+			r.modelSlug = sql.NullString{String: entry.Model, Valid: true}
+		}
+		if r.agentSlug == "" {
+			r.agentSlug = "unknown"
+		}
+		rows = append(rows, r)
 	}
-	return nil
-}
-
-var lineRangeRE = regexp.MustCompile(`^(\d+)(?:-(\d+))?$`)
-
-func parseLineRange(spec string) (int, int, bool) {
-	m := lineRangeRE.FindStringSubmatch(spec)
-	if m == nil {
-		return 0, 0, false
-	}
-	start, _ := strconv.Atoi(m[1])
-	end := start
-	if m[2] != "" {
-		end, _ = strconv.Atoi(m[2])
-	}
-	return start, end, true
+	return rows
 }
 
 func lookupRanges(repoRoot, relPath string, lines []blameLine) (map[int]matchedRange, error) {
@@ -358,46 +342,69 @@ func lookupRanges(repoRoot, relPath string, lines []blameLine) (map[int]matchedR
 	// blame after cloning). A note's ranges are matched like any other, by
 	// the line's number in the commit that introduced it: exact for a v2
 	// note, the edit-time position for a v1 note.
+	//
+	// The notes are read from the local notes ref and then from the tracking
+	// ref that plain `git fetch` populates, so blame works right after a
+	// fetch even before the shadow (or `posthook notes fetch`) has merged
+	// the two.
 	local := map[string]bool{}
 	for _, r := range rows {
 		if r.commitSHA.Valid {
 			local[r.commitSHA.String] = true
 		}
 	}
+	// A commit the local record settles can still hold lines of sessions
+	// this machine never saw: a teammate's commit cherry-picked or squashed
+	// here, the HEAD of a fresh clone. The record cannot know those, so a
+	// note may add them. Lines of sessions that are on this machine stay
+	// what the record says, also when that is nothing.
+	foreign := func(entries []noteEntry) []noteEntry {
+		var out []noteEntry
+		for _, e := range entries {
+			if e.Session == "" || !sessionKnownLocally(db, e.Session) {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	entriesFor := func(sha string, note *noteBody) []noteEntry {
+		if note == nil {
+			return nil
+		}
+		if settled[sha] {
+			return foreign(note.Files[relPath])
+		}
+		return note.Files[relPath]
+	}
+	var lookedUp, orphans []string
 	for sha := range uniqueCommits {
-		if local[sha] || settled[sha] {
-			continue
-		}
-		note := readNoteForCommit(repoRoot, sha)
-		if note == nil || note.Files == nil {
-			continue
-		}
-		entries := note.Files[relPath]
-		for _, entry := range entries {
-			s, e, ok := parseLineRange(entry.Lines)
-			if !ok {
-				continue
-			}
-			r := rangeRow{
-				eventID:   fmt.Sprintf("note:%s:%s:%d-%d", sha, entry.Session, s, e),
-				agentSlug: entry.Agent,
-				eventTS:   entry.TS,
-				startLine: s,
-				endLine:   e,
-				commitSHA: sql.NullString{String: sha, Valid: true},
-			}
-			if entry.Session != "" {
-				r.sessionID = sql.NullString{String: entry.Session, Valid: true}
-			}
-			if entry.Model != "" {
-				r.modelSlug = sql.NullString{String: entry.Model, Valid: true}
-			}
-			if r.agentSlug == "" {
-				r.agentSlug = "unknown"
-			}
-			rows = append(rows, r)
+		if settled[sha] || !local[sha] {
+			lookedUp = append(lookedUp, sha)
 		}
 	}
+	sort.Strings(lookedUp)
+	index := carry.LoadIndex(repoRoot)
+	index.Load(lookedUp)
+	var fromNotes []rangeRow
+	for _, sha := range lookedUp {
+		if !index.Has(sha) {
+			orphans = append(orphans, sha)
+			continue
+		}
+		fromNotes = append(fromNotes, noteRows(sha, entriesFor(sha, index.Note(sha)))...)
+	}
+	// A commit with no note at all may be one made on the git host from
+	// commits that have notes: a squash merge, a rebase merge, a cherry-pick.
+	// Its lines are credited from theirs (internal/carry).
+	if len(orphans) > 0 {
+		derived := carry.Derive(repoRoot, index, orphans, relPath)
+		for _, sha := range orphans {
+			fromNotes = append(fromNotes, noteRows(sha, entriesFor(sha, derived[sha]))...)
+		}
+	}
+	// Ahead of the recorded ranges: where both speak for a line, the last
+	// one listed is taken, and that is the record.
+	rows = append(fromNotes, rows...)
 
 	if os.Getenv("POSTHOOK_DEBUG") == "1" {
 		logx.Debugf("blame: %d candidate range(s)", len(rows))

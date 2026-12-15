@@ -1,0 +1,351 @@
+package carry
+
+import (
+	"bufio"
+	"bytes"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/bilanc/posthook/internal/gitx"
+	"github.com/bilanc/posthook/internal/store"
+)
+
+// What derivation asks git. Everything here reads; nothing writes.
+
+// maxFileBytes is the largest file whose lines are carried. A larger one is
+// left out, as it is when a commit is attributed.
+const maxFileBytes = 1 << 20
+
+// addedLine is one line a commit adds to a file: its number in the commit's
+// copy of the file and a fingerprint of its text that ignores whitespace.
+type addedLine struct {
+	number  int
+	hash    uint64
+	trivial bool // no letter or digit: a blank line, a lone brace
+}
+
+// commitAdds is what one commit adds, as `git log -p` shows it.
+type commitAdds struct {
+	sha     string
+	at      int64 // committer time
+	parents []string
+	files   map[string][]addedLine
+}
+
+var hunkRE = regexp.MustCompile(`^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+
+// readAdds returns the lines each of shas adds, limited to files when any
+// are named, in one git call. A commit git does not have is left out. A
+// merge adds nothing here: its lines came in with its parents.
+func readAdds(root string, shas, files []string) map[string]*commitAdds {
+	if len(shas) == 0 {
+		return nil
+	}
+	var stdin strings.Builder
+	for _, sha := range shas {
+		stdin.WriteString(sha + "\n")
+	}
+	if len(files) > 0 {
+		stdin.WriteString("--\n")
+		for _, file := range files {
+			if !strings.ContainsAny(file, "\n\x00") {
+				stdin.WriteString(file + "\n")
+			}
+		}
+	}
+	// Revisions and paths go in on stdin so that their number is not limited
+	// by the command line. Renames are followed (-M) as `git blame` follows
+	// them: a renamed file adds only the lines that changed.
+	out, err := gitx.OutputWithInput(root, stdin.String(),
+		"--literal-pathspecs", "-c", "core.quotePath=false",
+		"log", "--ignore-missing", "--no-walk=unsorted", "--root", "--format=%x00%H %ct %P",
+		"-p", "--unified=0", "-M", "--no-color", "--no-ext-diff", "--no-textconv",
+		"--stdin")
+	if err != nil {
+		return nil
+	}
+	return parseAdds(out)
+}
+
+// parseAdds reads `git log --format=%x00%H %ct %P -p --unified=0`.
+//
+// A hunk's lines are counted off from its header, so a line of content that
+// happens to look like a header ("+++ b/x" is how the added line "++ b/x"
+// prints) is never taken for one.
+func parseAdds(out []byte) map[string]*commitAdds {
+	adds := map[string]*commitAdds{}
+	var cur *commitAdds
+	file := ""
+	oldLeft, newLeft, number := 0, 0, 0
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case strings.HasPrefix(line, "\x00"):
+			fields := strings.Fields(line[1:])
+			if len(fields) < 2 {
+				cur = nil
+				continue
+			}
+			cur = &commitAdds{sha: fields[0], parents: fields[2:], files: map[string][]addedLine{}}
+			cur.at, _ = strconv.ParseInt(fields[1], 10, 64)
+			adds[cur.sha] = cur
+			file, oldLeft, newLeft = "", 0, 0
+		case cur == nil:
+		case oldLeft > 0 && strings.HasPrefix(line, "-"):
+			oldLeft--
+		case newLeft > 0 && strings.HasPrefix(line, "+"):
+			if file != "" {
+				text := line[1:]
+				cur.files[file] = append(cur.files[file], addedLine{number: number, hash: store.NormHash(text), trivial: store.Trivial(text)})
+			}
+			number++
+			newLeft--
+		case strings.HasPrefix(line, "diff --git "):
+			file, oldLeft, newLeft = "", 0, 0
+		case strings.HasPrefix(line, "+++ "):
+			file = diffPath(line[4:])
+		case strings.HasPrefix(line, "@@"):
+			m := hunkRE.FindStringSubmatch(line)
+			if m == nil {
+				continue
+			}
+			oldLeft, newLeft = 1, 1
+			if m[1] != "" {
+				oldLeft, _ = strconv.Atoi(m[1])
+			}
+			number, _ = strconv.Atoi(m[2])
+			if m[3] != "" {
+				newLeft, _ = strconv.Atoi(m[3])
+			}
+		}
+	}
+	return adds
+}
+
+// diffPath reads the file a "+++ " line names: "b/<path>", quoted when the
+// path has characters git escapes, "/dev/null" for a file that is deleted.
+// Empty when there is no file to name.
+func diffPath(spec string) string {
+	if strings.HasPrefix(spec, `"`) {
+		// git ends a quoted name at the closing quote; what follows is not
+		// part of it.
+		end := strings.LastIndex(spec, `"`)
+		unquoted, err := strconv.Unquote(spec[:end+1])
+		if err != nil {
+			return ""
+		}
+		spec = unquoted
+	} else {
+		// A name with a space in it is followed by a tab.
+		spec = strings.TrimSuffix(spec, "\t")
+	}
+	path, ok := strings.CutPrefix(spec, "b/")
+	if !ok {
+		return ""
+	}
+	return path
+}
+
+// blamedLine is one line of a file as `git blame` accounts for it: the
+// commit that introduced it, the line's number in that commit and the file's
+// name there. boundary marks a line that is older than the range blamed.
+type blamedLine struct {
+	sha      string
+	orig     int
+	path     string
+	boundary bool
+	hash     uint64
+}
+
+var blameHeaderRE = regexp.MustCompile(`^([0-9a-f]{40,64}) (\d+) (\d+)(?: \d+)?$`)
+
+// blameRange blames file as it is in tip, not looking past base: a line
+// that base's history already has comes back as a boundary line. An empty
+// base blames the whole history. ok is false when git cannot blame the file
+// (tip does not have it).
+func blameRange(root, base, tip, file string) (lines []blamedLine, ok bool) {
+	args := []string{"blame", "--porcelain"}
+	if base != "" {
+		args = append(args, "^"+base)
+	}
+	args = append(args, tip, "--", file)
+	out, err := gitx.Output(root, args...)
+	if err != nil {
+		return nil, false
+	}
+	type commitInfo struct {
+		path     string
+		boundary bool
+	}
+	info := map[string]*commitInfo{}
+	rows := strings.Split(string(out), "\n")
+	for i := 0; i < len(rows); i++ {
+		m := blameHeaderRE.FindStringSubmatch(rows[i])
+		if m == nil {
+			continue
+		}
+		sha := m[1]
+		orig, _ := strconv.Atoi(m[2])
+		ci := info[sha]
+		if ci == nil {
+			ci = &commitInfo{}
+			info[sha] = ci
+		}
+		for i++; i < len(rows) && !strings.HasPrefix(rows[i], "\t"); i++ {
+			key, value, _ := strings.Cut(rows[i], " ")
+			switch key {
+			case "boundary":
+				ci.boundary = true
+			case "filename":
+				ci.path = value
+			}
+		}
+		if i >= len(rows) {
+			break
+		}
+		lines = append(lines, blamedLine{sha: sha, orig: orig, path: ci.path, boundary: ci.boundary,
+			hash: store.NormHash(rows[i][1:])})
+	}
+	return lines, true
+}
+
+// fileHashes returns the fingerprint of every line of file as it is in rev.
+// ok is false when rev does not have the file or it is too large to carry.
+func fileHashes(root, rev, file string) (hashes []uint64, ok bool) {
+	if strings.ContainsAny(file, "\n\x00") {
+		return nil, false
+	}
+	spec := rev + ":" + file
+	body, found := catObjects(root, []string{spec})[spec]
+	if !found || len(body) > maxFileBytes {
+		return nil, false
+	}
+	text := strings.TrimSuffix(string(body), "\n")
+	if text == "" {
+		return nil, true
+	}
+	for _, line := range strings.Split(text, "\n") {
+		hashes = append(hashes, store.NormHash(line))
+	}
+	return hashes, true
+}
+
+// catObjects returns the content of each named object (an id, or
+// "<rev>:<path>") in one git call. An object git does not have is left out.
+func catObjects(root string, names []string) map[string][]byte {
+	out := map[string][]byte{}
+	if len(names) == 0 {
+		return out
+	}
+	raw, err := gitx.OutputWithInput(root, strings.Join(names, "\n")+"\n", "cat-file", "--batch")
+	if err != nil {
+		return out
+	}
+	// One answer per name, in order: "<id> <type> <size>\n<content>\n", or
+	// "<name> missing\n".
+	for _, name := range names {
+		nl := bytes.IndexByte(raw, '\n')
+		if nl < 0 {
+			break
+		}
+		header := string(raw[:nl])
+		raw = raw[nl+1:]
+		fields := strings.Fields(header)
+		if strings.HasSuffix(header, " missing") || len(fields) != 3 {
+			continue
+		}
+		size, err := strconv.Atoi(fields[2])
+		if err != nil || size > len(raw) {
+			break
+		}
+		out[name] = raw[:size]
+		raw = raw[size:]
+		if len(raw) > 0 && raw[0] == '\n' {
+			raw = raw[1:]
+		}
+	}
+	return out
+}
+
+// presentCommits returns those of shas the repository has, in one git call.
+func presentCommits(root string, shas []string) map[string]bool {
+	have := map[string]bool{}
+	if len(shas) == 0 {
+		return have
+	}
+	out, err := gitx.OutputWithInput(root, strings.Join(shas, "\n")+"\n", "cat-file", "--batch-check")
+	if err != nil {
+		return have
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[1] == "commit" {
+			have[fields[0]] = true
+		}
+	}
+	return have
+}
+
+// Missing returns those of shas the repository does not have.
+func Missing(root string, shas []string) []string {
+	have := presentCommits(root, shas)
+	var out []string
+	for _, sha := range shas {
+		if !have[sha] {
+			out = append(out, sha)
+		}
+	}
+	return out
+}
+
+// heads returns those of shas that none of the others descends from: the
+// newest commit of each line of history among them. Input order is kept.
+func heads(root string, shas []string) []string {
+	if len(shas) < 2 {
+		return shas
+	}
+	out, err := gitx.Output(root, append([]string{"merge-base", "--independent"}, shas...)...)
+	if err != nil {
+		return shas
+	}
+	independent := map[string]bool{}
+	for _, sha := range strings.Fields(string(out)) {
+		independent[sha] = true
+	}
+	var kept []string
+	for _, sha := range shas {
+		if independent[sha] {
+			kept = append(kept, sha)
+		}
+	}
+	if len(kept) == 0 {
+		return shas
+	}
+	return kept
+}
+
+// ShallowBoundary returns the commits a shallow clone's history stops at.
+// Such a commit's parents are missing, so git shows it as adding every line
+// of every file, and nothing can be said about what it really added.
+func ShallowBoundary(root string) map[string]bool {
+	boundary := map[string]bool{}
+	if gitx.Run(root, "rev-parse", "--is-shallow-repository") != "true" {
+		return boundary
+	}
+	path := gitx.Run(root, "rev-parse", "--path-format=absolute", "--git-path", "shallow")
+	if path == "" {
+		return boundary
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return boundary
+	}
+	for _, sha := range strings.Fields(string(data)) {
+		boundary[sha] = true
+	}
+	return boundary
+}
