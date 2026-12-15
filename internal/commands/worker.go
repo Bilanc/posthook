@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bilanc/posthook/internal/config"
+	"github.com/bilanc/posthook/internal/detach"
 	"github.com/bilanc/posthook/internal/ingest"
 	"github.com/bilanc/posthook/internal/logx"
 	"github.com/bilanc/posthook/internal/paths"
@@ -68,20 +69,20 @@ func runWorker(managed bool) error {
 		return err
 	}
 
-	// Singleton: hold an exclusive, non-blocking flock for the worker's whole
+	// Singleton: hold an exclusive, non-blocking lock for the worker's whole
 	// lifetime. If another worker holds it, exit quietly — there's nothing to do.
 	lockFile, err := os.OpenFile(workerLockPath(), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
 	}
 	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(lockFile); err != nil {
 		logx.Debugf("worker: another instance is running, exiting")
 		return nil
 	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+	defer unlockFile(lockFile)
 	// Record our pid in the lock file so `posthook uninstall` can signal us.
-	// The flock is the real guard; the pid is advisory and only read while
+	// The lock is the real guard; the pid is advisory and only read while
 	// the lock is held.
 	_ = lockFile.Truncate(0)
 	_, _ = lockFile.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
@@ -240,7 +241,7 @@ func workerPIDs() []int {
 }
 
 // workerRunning reports whether a worker currently holds the singleton lock.
-// It probes with a non-blocking flock: if it can acquire (then immediately
+// It probes with a non-blocking lock: if it can acquire (then immediately
 // release) the lock, no worker is running. Read-only — never spawns.
 func workerRunning() bool {
 	f, err := os.OpenFile(workerLockPath(), os.O_CREATE|os.O_RDWR, 0o644)
@@ -248,16 +249,16 @@ func workerRunning() bool {
 		return false
 	}
 	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(f); err != nil {
 		return true // someone else holds it
 	}
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = unlockFile(f)
 	return false
 }
 
 // ensureWorker spawns a background worker if one isn't already running. It's
 // called from the hot ingest path, so it must be near-free in the common case
-// (worker already up): a single non-blocking flock probe. Only when the probe
+// (worker already up): a single non-blocking lock probe. Only when the probe
 // shows no live worker does it spawn a detached process. All failures are
 // swallowed — a missing worker just means events drain a little later.
 func ensureWorker() {
@@ -269,10 +270,10 @@ func ensureWorker() {
 		return
 	}
 	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(f); err != nil {
 		return // worker already running
 	}
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = unlockFile(f)
 
 	spawnWorker()
 }
@@ -292,7 +293,7 @@ func spawnWorker() {
 	}
 
 	cmd := exec.Command(exe, "worker")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detach.Set(cmd)
 	cmd.Stdin = nil
 	if logFile != nil {
 		cmd.Stdout = logFile

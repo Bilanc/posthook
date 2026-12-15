@@ -36,8 +36,15 @@ func TestHookCommandPrintsNothingAndExitsZero(t *testing.T) {
 		if err != nil {
 			return
 		}
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 1 {
-			_ = syscall.Kill(pid, syscall.SIGTERM)
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || pid <= 1 {
+			return
+		}
+		// SIGTERM where there is one; Windows has none, so kill it there.
+		if p, err := os.FindProcess(pid); err == nil {
+			if p.Signal(syscall.SIGTERM) != nil {
+				_ = p.Kill()
+			}
 		}
 	})
 

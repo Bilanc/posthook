@@ -1,9 +1,11 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 
 	"github.com/spf13/cobra"
 )
@@ -37,6 +39,9 @@ idempotent ` + "`posthook init`" + `. Your local database and cloud sync config 
 }
 
 func runUpdate(pinVersion string) error {
+	if runtime.GOOS == "windows" {
+		return errors.New("`posthook update` is not supported on Windows yet: the installer it re-runs is a POSIX shell script")
+	}
 	// Mirror install.sh's downloader preference: curl, then wget.
 	var dl string
 	switch {

@@ -5,6 +5,7 @@
 package commands
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -77,7 +78,9 @@ func runInit(binFlag string) error {
 
 	// Git shadow — primary mechanism for commit capture across all repos.
 	logx.Info("Git shadow:")
-	if err := runInstallShadow(); err != nil {
+	if err := runInstallShadow(); errors.Is(err, errShadowOnWindows) {
+		logx.Infof("  %v", err)
+	} else if err != nil {
 		logx.Warnf("shadow install failed: %v", err)
 		logx.Warn("Falling back to per-repo hooks only. Use `posthook track <path>` for each repo, or fix the shadow and re-run `posthook install-shadow`.")
 	}

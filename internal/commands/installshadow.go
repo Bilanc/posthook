@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/bilanc/posthook/internal/logx"
@@ -13,6 +14,12 @@ import (
 
 	"github.com/spf13/cobra"
 )
+
+// errShadowOnWindows is what the shadow commands return on Windows. The
+// shadow is a `git` symlink placed ahead of the real git on PATH, and the
+// Windows port measures through the agents' own hooks without it.
+var errShadowOnWindows = errors.New("the git shadow is not supported on Windows yet; " +
+	"commits are captured by per-repo hooks (`posthook track <path>`) and the git template instead")
 
 func newInstallShadowCmd() *cobra.Command {
 	return &cobra.Command{
@@ -83,6 +90,9 @@ func CheckShadowHealth() ShadowHealth {
 }
 
 func runInstallShadow() error {
+	if runtime.GOOS == "windows" {
+		return errShadowOnWindows
+	}
 	posthookPath := resolvePosthookBinaryPath()
 	if posthookPath == "" {
 		return errors.New("cannot determine posthook binary path. Set POSTHOOK_BIN to an absolute path and retry.")
@@ -128,6 +138,9 @@ func runInstallShadow() error {
 }
 
 func runUninstallShadow() error {
+	if runtime.GOOS == "windows" {
+		return errShadowOnWindows
+	}
 	posthookPath := resolvePosthookBinaryPath()
 	if posthookPath == "" {
 		return errors.New("cannot determine posthook binary path.")

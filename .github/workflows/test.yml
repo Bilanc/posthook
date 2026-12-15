@@ -1,0 +1,49 @@
+name: test
+
+# Builds, vets and tests the Go module on Windows for every push to main and
+# every pull request. macOS and Linux can join as more jobs here.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Same opt-in as release.yml: run the action wrappers on Node 24.
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      # Check files out byte for byte, as on macOS and Linux, rather than with
+      # the runner's default CRLF conversion.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The Pi extension tests run posthook's TypeScript extension under
+      # Node and skip without a Node that can; the dashboard needs 24 too.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # Windows starts processes, git among them, far more slowly than
+      # macOS, where the ingest tests alone take about three minutes.
+      - name: Test
+        run: go test -timeout 30m ./...
