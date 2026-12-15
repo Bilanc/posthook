@@ -52,10 +52,10 @@ jobs:
       - name: Test (hook commands)
         run: go test -run "TestPosthookCommand|TestPowerShellCommand|TestIsPosthookCommand|TestHookScript" ./internal/installers/
 
-      # The uninstall prompt's answers. The rest of the commands package
-      # still writes into HOME.
-      - name: Test (uninstall prompt)
-        run: go test -run "TestConfirm" ./internal/commands/
+      # How the uninstall and identity prompts read answers. The rest of
+      # the commands package still writes into HOME.
+      - name: Test (terminal prompts)
+        run: go test -run "TestConfirm|TestPromptIdentity" ./internal/commands/
 
       # The whole suite, to see what still fails on Windows. It does not
       # fail the job; drop continue-on-error once the steps above cover
