@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -696,4 +697,237 @@ func TestAnOriginalWithAClockAFewMinutesAhead(t *testing.T) {
 	picked := r.git("rev-parse", "HEAD")
 
 	r.expect("the pick", r.derived([]string{picked})[picked], want("s-1", "f.txt", 3, 4, 5, 6, 7))
+}
+
+// lowerSourceBudget makes maxSources small for one test, so that a handful
+// of commits is more than it holds.
+func lowerSourceBudget(t *testing.T, n int) {
+	t.Helper()
+	before := maxSources
+	maxSources = n
+	t.Cleanup(func() { maxSources = before })
+}
+
+// commitAt commits everything with the clock set and returns the commit.
+func (r *testRepo) commitAt(at time.Time, message string) string {
+	r.t.Helper()
+	r.git("add", "-A")
+	r.gitAt(at, "commit", "-q", "-m", message)
+	return r.git("rev-parse", "HEAD")
+}
+
+// The budget is counted per file. A squash that keeps an agent's edit to a
+// file few commits touch and edits to a file many touch (a lockfile) is
+// credited for both: what CI writes for the whole commit is what blame works
+// out for each file alone, and once the note is written blame reads it and
+// derives nothing more.
+func TestABusyFileTakesNothingFromAnotherFile(t *testing.T) {
+	lowerSourceBudget(t, 3)
+	r := newRepo(t)
+	r.write("quiet.txt", base...)
+	r.write("busy.lock", "entry zero")
+	r.commit("init")
+
+	start := time.Now().Add(-48 * time.Hour)
+	r.git("checkout", "-q", "-b", "feature")
+	r.write("quiet.txt", with(base, "quiet agent one", "quiet agent two")...)
+	quiet := r.commitAt(start, "agent edits the quiet file")
+	r.note(quiet, "s-quiet", "quiet.txt:6-7")
+	// More commits to the busy file than the budget holds, every one newer
+	// than the commit above.
+	lock := []string{"entry zero"}
+	var wanted []string
+	for i := 1; i <= 5; i++ {
+		lock = append(lock, fmt.Sprintf("entry %d", i))
+		r.write("busy.lock", lock...)
+		sha := r.commitAt(start.Add(time.Duration(i)*time.Hour), fmt.Sprintf("agent bumps the lockfile, %d", i))
+		session := fmt.Sprintf("s-lock-%d", i)
+		r.note(sha, session, fmt.Sprintf("busy.lock:%d", i+1))
+		wanted = append(wanted, want(session, "busy.lock", i+1)...)
+	}
+	squash := r.squash("feature")
+
+	whole := Derive(r.dir, LoadIndex(r.dir), []string{squash})[squash]
+	if whole == nil {
+		t.Fatal("no note derived")
+	}
+	r.expect("whole commit", flatten(whole), join(want("s-quiet", "quiet.txt", 6, 7), wanted))
+	for _, file := range []string{"quiet.txt", "busy.lock"} {
+		one := Derive(r.dir, LoadIndex(r.dir), []string{squash}, file)[squash]
+		if one == nil || !reflect.DeepEqual(one.Files[file], whole.Files[file]) {
+			t.Errorf("%s alone: %+v, in the whole commit: %+v", file, one, whole.Files[file])
+		}
+	}
+}
+
+// Commits that cannot be what the commit was made from do not count against
+// the budget: newer commits with notes for the same file, on other branches,
+// that share no line with it.
+func TestCommitsThatCannotBeTheOriginalAreNotCounted(t *testing.T) {
+	lowerSourceBudget(t, 2)
+	r := newRepo(t)
+	r.write("f.txt", base...)
+	r.commit("init")
+
+	start := time.Now().Add(-48 * time.Hour)
+	r.git("checkout", "-q", "-b", "feature")
+	r.write("f.txt", with(base, "agent one", "agent two")...)
+	original := r.commitAt(start, "agent work")
+	r.note(original, "s1", "f.txt:6-7")
+	for i := 1; i <= 4; i++ {
+		r.git("checkout", "-q", "-b", fmt.Sprintf("other-%d", i), "main")
+		r.write("f.txt", with(base, fmt.Sprintf("somebody else's %d", i), fmt.Sprintf("and their next %d", i))...)
+		sha := r.commitAt(start.Add(time.Duration(i)*time.Hour), fmt.Sprintf("unrelated agent work, %d", i))
+		r.note(sha, fmt.Sprintf("s-other-%d", i), "f.txt:6-7")
+	}
+	squash := r.squash("feature")
+	r.expect("squash commit", r.derived([]string{squash})[squash], want("s1", "f.txt", 6, 7))
+}
+
+// What the budget does bound: of the commits whose change to a file the
+// commit keeps, the newest are placed and the rest are not looked at.
+func TestTheBudgetKeepsTheNewestCandidates(t *testing.T) {
+	r := newRepo(t)
+	r.write("f.txt", base...)
+	r.commit("init")
+
+	// Two branches that never meet, each with an agent's lines, and a commit
+	// that holds both.
+	start := time.Now().Add(-48 * time.Hour)
+	r.git("checkout", "-q", "-b", "older", "main")
+	r.write("f.txt", with(base, "older one", "older two")...)
+	older := r.commitAt(start, "agent work, first")
+	r.note(older, "s-older", "f.txt:6-7")
+	r.git("checkout", "-q", "-b", "newer", "main")
+	r.write("f.txt", with([]string{"newer one", "newer two"}, base...)...)
+	newer := r.commitAt(start.Add(time.Hour), "agent work, second")
+	r.note(newer, "s-newer", "f.txt:1-2")
+	r.git("checkout", "-q", "main")
+	r.write("f.txt", with([]string{"newer one", "newer two"}, with(base, "older one", "older two")...)...)
+	both := r.commit("both, by hand on the host")
+
+	r.expect("within the budget", r.derived([]string{both})[both],
+		join(want("s-newer", "f.txt", 1, 2), want("s-older", "f.txt", 8, 9)))
+	lowerSourceBudget(t, 1)
+	r.expect("one over the budget", r.derived([]string{both})[both], want("s-newer", "f.txt", 1, 2))
+}
+
+// A hunk with context in it: two changes that lie close together, joined
+// into one hunk. The lines added after the context keep their numbers.
+func TestParseAddsCountsContextLines(t *testing.T) {
+	out := "\x00aaaa 100 bbbb\n\n" +
+		"diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n" +
+		// The blank line of context has nothing in front of it, as
+		// diff.suppressBlankEmpty prints it.
+		"@@ -10,2 +10,4 @@ nine\n+ten\n eleven\n\n+thirteen\n" +
+		"diff --git a/g.txt b/g.txt\nindex 1..2 100644\n--- a/g.txt\n+++ b/g.txt\n" +
+		"@@ -1,2 +1,3 @@\n one\n-two\n+TWO\n+three\n"
+	adds := parseAdds([]byte(out))["aaaa"]
+	if adds == nil {
+		t.Fatal("no commit read")
+	}
+	numbers := func(file string) []int {
+		var out []int
+		for _, l := range adds.files[file] {
+			out = append(out, l.number)
+		}
+		return out
+	}
+	if got := numbers("f.txt"); !reflect.DeepEqual(got, []int{10, 13}) {
+		t.Errorf("f.txt added lines %v, want 10 and 13", got)
+	}
+	if got := numbers("g.txt"); !reflect.DeepEqual(got, []int{2, 3}) {
+		t.Errorf("g.txt added lines %v, want 2 and 3", got)
+	}
+}
+
+// What is derived does not depend on how the machine has git set up to
+// print diffs and file names.
+func TestGitSettingsDoNotChangeWhatIsDerived(t *testing.T) {
+	r := newRepo(t)
+	lines := []string{"l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "", "l12", "l13", "l14"}
+	r.write("f.txt", lines...)
+	r.commit("init")
+
+	// The agent adds two lines with two lines between them, one of them
+	// blank: close enough for diff.interHunkContext to print them as one hunk.
+	r.git("checkout", "-q", "-b", "feature")
+	edited := with(lines[:9], "agent ten")
+	edited = append(edited, "l10", "", "agent thirteen")
+	edited = append(edited, lines[11:]...)
+	r.write("f.txt", edited...)
+	s1 := r.commit("agent work")
+	r.note(s1, "s1", "f.txt:10,13")
+	// And the file is renamed, with one more line.
+	r.git("mv", "f.txt", "g.txt")
+	r.write("g.txt", with(edited, "by hand, after the rename")...)
+	renamed := r.commit("rename")
+	r.git("checkout", "-q", "main")
+	r.git("merge", "-q", "--squash", s1)
+	r.git("-c", "user.name=Host", "-c", "user.email=host@example.com", "commit", "-q", "-m", "squash")
+	squash := r.git("rev-parse", "HEAD")
+
+	wanted := want("s1", "f.txt", 10, 13)
+	r.expect("git as it comes", r.derived([]string{squash})[squash], wanted)
+	plain := readAdds(r.dir, []string{renamed}, []string{"g.txt"})[renamed]
+
+	for name, settings := range map[string][]string{
+		"no prefix on file names":      {"diff.noprefix=true"},
+		"other prefixes on file names": {"diff.srcPrefix=before/", "diff.dstPrefix=after/"},
+		"mnemonic prefixes":            {"diff.mnemonicPrefix=true"},
+		"hunks joined":                 {"diff.interHunkContext=3"},
+		"hunks joined, no prefix":      {"diff.noprefix=true", "diff.interHunkContext=3"},
+		"hunks joined, blank context":  {"diff.interHunkContext=3", "diff.suppressBlankEmpty=true"},
+		"log follows renames":          {"log.follow=true"},
+		"file names quoted in full":    {"core.quotePath=true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, setting := range settings {
+				key, value, _ := strings.Cut(setting, "=")
+				r.git("config", key, value)
+				t.Cleanup(func() { r.git("config", "--unset", key) })
+			}
+			sub := &testRepo{t: t, dir: r.dir}
+			sub.expect("squash commit", sub.derived([]string{squash})[squash], wanted)
+			sub.expect("squash commit, one file", sub.derived([]string{squash}, "f.txt")[squash], wanted)
+			if got := readAdds(r.dir, []string{renamed}, []string{"g.txt"})[renamed]; !reflect.DeepEqual(got, plain) {
+				t.Errorf("one path of the commit that renames the file reads %+v, and %+v with git as it comes", got, plain)
+			}
+		})
+	}
+}
+
+// git prints a file name in quotes, with its bytes escaped, when it holds
+// something git escapes: by default every character that is not ASCII. The
+// note names the file as it is.
+func TestAFileWhoseNameGitQuotes(t *testing.T) {
+	names := []string{"café.txt", "dir/naïve file.txt"}
+	if runtime.GOOS != "windows" {
+		// Not a name Windows allows.
+		names = append(names, `say"hi".txt`)
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			r := newRepo(t)
+			r.write(name, base...)
+			r.commit("init")
+			r.git("checkout", "-q", "-b", "feature")
+			r.write(name, with(base, "agent one", "agent two")...)
+			s1 := r.commit("agent work")
+			body, err := json.Marshal(Note{V: 2, Commit: s1, Files: map[string][]Entry{
+				name: {{Lines: "6-7", Agent: "claude-code", Session: "s1", TS: "2026-11-27T10:00:00Z"}},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.noteRaw(s1, string(body))
+			r.git("checkout", "-q", "main")
+			r.write("other.txt", "main moved on")
+			r.commit("main moves")
+
+			squash := r.squash("feature")
+			r.expect("squash commit", r.derived([]string{squash})[squash], want("s1", name, 6, 7))
+			r.expect("squash commit, one file", r.derived([]string{squash}, name)[squash], want("s1", name, 6, 7))
+		})
+	}
 }

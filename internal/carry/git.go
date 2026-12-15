@@ -34,6 +34,18 @@ type commitAdds struct {
 	files   map[string][]addedLine
 }
 
+// diffOptions fix how git writes the diffs parseAdds reads, whatever the
+// machine's configuration says: no context lines, and none between two hunks
+// that lie close together either (diff.interHunkContext joins them), the
+// a/ and b/ in front of file names (diff.noprefix, diff.mnemonicPrefix,
+// diff.srcPrefix and diff.dstPrefix change them), no colour, and the file's
+// own text, not what an external tool or a textconv filter makes of it.
+// Renames are followed (-M) as `git blame` follows them.
+var diffOptions = []string{
+	"--unified=0", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/",
+	"-M", "--no-color", "--no-ext-diff", "--no-textconv",
+}
+
 var hunkRE = regexp.MustCompile(`^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
 // readAdds returns the lines each of shas adds, limited to files when any
@@ -56,24 +68,27 @@ func readAdds(root string, shas, files []string) map[string]*commitAdds {
 		}
 	}
 	// Revisions and paths go in on stdin so that their number is not limited
-	// by the command line. Renames are followed (-M) as `git blame` follows
-	// them: a renamed file adds only the lines that changed.
-	out, err := gitx.OutputWithInput(root, stdin.String(),
-		"--literal-pathspecs", "-c", "core.quotePath=false",
-		"log", "--ignore-missing", "--no-walk=unsorted", "--root", "--format=%x00%H %ct %P",
-		"-p", "--unified=0", "-M", "--no-color", "--no-ext-diff", "--no-textconv",
-		"--stdin")
+	// by the command line. log.follow is turned off: with it, a log of one
+	// path (one file of a commit, for `posthook blame`) reads the commits
+	// under the names the file had before, and no longer says what the same
+	// log of several paths says.
+	args := []string{"--literal-pathspecs", "-c", "core.quotePath=false", "-c", "log.follow=false",
+		"log", "--ignore-missing", "--no-walk=unsorted", "--root", "--format=%x00%H %ct %P", "-p"}
+	args = append(append(args, diffOptions...), "--stdin")
+	out, err := gitx.OutputWithInput(root, stdin.String(), args...)
 	if err != nil {
 		return nil
 	}
 	return parseAdds(out)
 }
 
-// parseAdds reads `git log --format=%x00%H %ct %P -p --unified=0`.
+// parseAdds reads `git log --format=%x00%H %ct %P -p` (diffOptions).
 //
 // A hunk's lines are counted off from its header, so a line of content that
 // happens to look like a header ("+++ b/x" is how the added line "++ b/x"
-// prints) is never taken for one.
+// prints) is never taken for one. diffOptions ask for hunks without context;
+// a context line is counted all the same, as a line of both sides, so the
+// lines added after it keep their numbers.
 func parseAdds(out []byte) map[string]*commitAdds {
 	adds := map[string]*commitAdds{}
 	var cur *commitAdds
@@ -104,6 +119,12 @@ func parseAdds(out []byte) map[string]*commitAdds {
 			}
 			number++
 			newLeft--
+		case oldLeft > 0 && newLeft > 0 && (line == "" || strings.HasPrefix(line, " ")):
+			// Context, which both sides have. A blank one can come with
+			// nothing in front of it (diff.suppressBlankEmpty).
+			oldLeft--
+			newLeft--
+			number++
 		case strings.HasPrefix(line, "diff --git "):
 			file, oldLeft, newLeft = "", 0, 0
 		case strings.HasPrefix(line, "+++ "):
@@ -168,7 +189,7 @@ var blameHeaderRE = regexp.MustCompile(`^([0-9a-f]{40,64}) (\d+) (\d+)(?: \d+)?$
 // base blames the whole history. ok is false when git cannot blame the file
 // (tip does not have it).
 func blameRange(root, base, tip, file string) (lines []blamedLine, ok bool) {
-	args := []string{"blame", "--porcelain"}
+	args := []string{"-c", "core.quotePath=false", "blame", "--porcelain"}
 	if base != "" {
 		args = append(args, "^"+base)
 	}
@@ -201,7 +222,7 @@ func blameRange(root, base, tip, file string) (lines []blamedLine, ok bool) {
 			case "boundary":
 				ci.boundary = true
 			case "filename":
-				ci.path = value
+				ci.path = blamePath(value)
 			}
 		}
 		if i >= len(rows) {
@@ -211,6 +232,19 @@ func blameRange(root, base, tip, file string) (lines []blamedLine, ok bool) {
 			hash: store.NormHash(rows[i][1:])})
 	}
 	return lines, true
+}
+
+// blamePath reads the name `git blame --porcelain` gives a file: the name as
+// it is, or in quotes with its bytes escaped the way C escapes them when git
+// finds something in it to escape (a quote, a tab, and under core.quotePath
+// every byte that is not ASCII).
+func blamePath(name string) string {
+	if strings.HasPrefix(name, `"`) {
+		if unquoted, err := strconv.Unquote(name); err == nil {
+			return unquoted
+		}
+	}
+	return name
 }
 
 // fileHashes returns the fingerprint of every line of file as it is in rev.

@@ -55,9 +55,15 @@ import (
 	"github.com/bilanc/posthook/internal/lineranges"
 )
 
-// maxSources bounds the commits with a note that are compared with the
-// commits being derived, per call: the newest ones.
-const maxSources = 400
+// maxSources bounds, for one commit and one file, the commits with a note
+// that are placed in history against the commit, which costs two git calls
+// each: the newest of the ones whose change to the file the commit keeps. The
+// commits that only share lines with it are bounded by it too. Commits that
+// cannot be the commit's original (another file, made later, no line in
+// common) are left out before the count, so a file that many commits with
+// notes touch takes nothing from another file, nor from another commit. A
+// variable so that a test can lower it.
+var maxSources = 400
 
 // clockSlack is how much newer than a commit one of its originals may look.
 // The original is made on a developer's machine and the commit on the host,
@@ -124,8 +130,30 @@ func Derive(root string, ix *Index, commits []string, files ...string) map[strin
 		}
 		return sources[i] < sources[j]
 	})
-	if len(sources) > maxSources {
-		sources = sources[:maxSources]
+	// What each source adds to each file its note credits, in that order. A
+	// file's candidates are its own: they are counted (maxSources) apart
+	// from every other file's.
+	candidates := map[string][]*candidate{}
+	for _, sha := range sources {
+		c, note := sourceAdds[sha], ix.Note(sha)
+		if c == nil || note == nil {
+			continue
+		}
+		for file, lines := range c.files {
+			if len(note.Files[file]) == 0 {
+				continue
+			}
+			cand := &candidate{sha: sha, at: c.at, lines: map[uint64]int{}}
+			for _, l := range lines {
+				if !l.trivial {
+					cand.lines[l.hash]++
+					cand.total++
+				}
+			}
+			if cand.total > 0 {
+				candidates[file] = append(candidates[file], cand)
+			}
+		}
 	}
 
 	d := &deriver{root: root, ix: ix, ancestor: map[[2]string][2]bool{}}
@@ -140,7 +168,7 @@ func Derive(root string, ix *Index, commits []string, files ...string) map[strin
 		}
 		credit := newCredit()
 		for _, file := range sortedKeys(c.files) {
-			anchors := d.anchors(sha, c.at, file, c.files[file], sources, sourceAdds)
+			anchors := d.anchors(sha, c.at, c.files[file], candidates[file])
 			if len(anchors) > 0 {
 				d.attribute(base, sha, file, c.files[file], anchors, credit)
 			}
@@ -228,11 +256,9 @@ func diffAdds(root, base, tip string, files []string) map[string][]addedLine {
 	if base == "" || tip == "" {
 		return nil
 	}
-	args := []string{"--literal-pathspecs", "-c", "core.quotePath=false",
-		"diff", "--unified=0", "-M", "--no-color", "--no-ext-diff", "--no-textconv", base, tip, "--"}
-	for _, file := range files {
-		args = append(args, file)
-	}
+	args := []string{"--literal-pathspecs", "-c", "core.quotePath=false", "diff"}
+	args = append(append(args, diffOptions...), base, tip, "--")
+	args = append(args, files...)
 	out, err := gitx.Output(root, args...)
 	if err != nil {
 		return nil
@@ -243,6 +269,15 @@ func diffAdds(root, base, tip string, files []string) map[string][]addedLine {
 		return c.files
 	}
 	return nil
+}
+
+// candidate is a commit with a note for a file and the lines it adds to the
+// file that count: by fingerprint, how many of each.
+type candidate struct {
+	sha   string
+	at    int64 // committer time
+	lines map[uint64]int
+	total int
 }
 
 type deriver struct {
@@ -263,7 +298,8 @@ func (d *deriver) isAncestor(a, b string) (is, known bool) {
 	return is, err == nil
 }
 
-// anchors picks the commits to blame for the lines target adds to file.
+// anchors picks the commits to blame for the lines target adds to a file,
+// from the commits with a note for the file (candidates, newest first).
 //
 // First the sources whose change to the file the target keeps (the newest
 // of each line of history: blaming it reaches the ones before it). Then the
@@ -276,7 +312,10 @@ func (d *deriver) isAncestor(a, b string) (is, known bool) {
 // the target (at, by the committers' clocks, less clockSlack), one the
 // target descends from and one that descends from the target are none of
 // them what the target was made from, however alike they are.
-func (d *deriver) anchors(target string, at int64, file string, lines []addedLine, sources []string, sourceAdds map[string]*commitAdds) []string {
+//
+// No more than maxSources candidates are placed in history, and no more than
+// that are kept as related: the newest that got that far.
+func (d *deriver) anchors(target string, at int64, lines []addedLine, candidates []*candidate) []string {
 	mine := map[uint64]int{}
 	for _, l := range lines {
 		if !l.trivial {
@@ -300,33 +339,25 @@ func (d *deriver) anchors(target string, at int64, file string, lines []addedLin
 		return known && !is
 	}
 	var kept, related []string
-	for _, source := range sources {
-		c := sourceAdds[source]
-		if c == nil || len(c.files[file]) == 0 || c.at > at+clockSlack {
+	placed := 0
+	for _, c := range candidates {
+		if c.at > at+clockSlack {
 			continue
-		}
-		if n := d.ix.Note(source); n == nil || len(n.Files[file]) == 0 {
-			continue
-		}
-		theirs := map[uint64]int{}
-		total := 0
-		for _, l := range c.files[file] {
-			if !l.trivial {
-				theirs[l.hash]++
-				total++
-			}
 		}
 		shared := 0
-		for hash, n := range theirs {
+		for hash, n := range c.lines {
 			shared += min(n, mine[hash])
 		}
 		switch {
 		case shared == 0:
-		case shared*2 <= total:
-			related = append(related, source)
-		default:
-			if apart(source) {
-				kept = append(kept, source)
+		case shared*2 <= c.total:
+			if len(related) < maxSources {
+				related = append(related, c.sha)
+			}
+		case placed < maxSources:
+			placed++
+			if apart(c.sha) {
+				kept = append(kept, c.sha)
 			}
 		}
 	}
