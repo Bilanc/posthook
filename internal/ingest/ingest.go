@@ -719,6 +719,13 @@ func writeNoteForCommit(db *store.DB, repoRoot, repoID, sha, commitID string, ca
 		}
 	}
 	if count == 0 {
+		if hadNote && derivedNote(repoRoot, sha) {
+			// Not a note this machine wrote: `posthook notes carry` worked
+			// it out from the notes of the commits this one holds, which
+			// are someone else's sessions. Having nothing to say about the
+			// commit here is no reason to take that away from everyone.
+			return nil
+		}
 		if hadNote {
 			// The note was written when this commit was attributed without an
 			// earlier commit that has since been recorded. The ranges are
@@ -758,6 +765,19 @@ func writeNoteForCommit(db *store.DB, repoRoot, repoID, sha, commitID string, ca
 		logx.Debugf("note: wrote %d range(s) for %s", count, sha[:7])
 	}
 	return nil
+}
+
+// derivedNote reports whether the commit's note is one that was derived from
+// other commits' notes (it lists them under "carried") and not recorded.
+func derivedNote(repoRoot, sha string) bool {
+	body, err := gitx.Output(repoRoot, "notes", "--ref="+paths.NotesRef, "show", sha)
+	if err != nil {
+		return false
+	}
+	var note struct {
+		Carried []string `json:"carried"`
+	}
+	return json.Unmarshal(body, &note) == nil && len(note.Carried) > 0
 }
 
 // firstLine is the first line of a note entry's "a-b" or "a".

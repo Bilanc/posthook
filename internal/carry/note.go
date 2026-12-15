@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bilanc/posthook/internal/gitx"
 	"github.com/bilanc/posthook/internal/notes"
@@ -52,6 +53,26 @@ func (n *Note) Lines() int {
 		}
 	}
 	return total
+}
+
+// written is when the newest of the note's lines was written, in UTC and in
+// a form that sorts as text. Empty when the note gives no time it can read.
+func (n *Note) written() string {
+	if n == nil {
+		return ""
+	}
+	var newest time.Time
+	for _, entries := range n.Files {
+		for _, e := range entries {
+			if at, err := time.Parse(time.RFC3339, e.TS); err == nil && at.After(newest) {
+				newest = at
+			}
+		}
+	}
+	if newest.IsZero() {
+		return ""
+	}
+	return newest.UTC().Format("2006-01-02T15:04:05.000000000Z")
 }
 
 // entryAt returns the entry that credits line number in file, the last one

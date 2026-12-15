@@ -12,14 +12,15 @@
 // database, so it gives the same answer on the author's machine, on a
 // teammate's and in CI. For a commit and a file it adds lines to:
 //
-//  1. The sources are the commits with a note for that file that the commit
-//     does not descend from and whose change to the file it keeps: more than
-//     half of the lines the source adds to the file are lines the commit adds
-//     to it too (lines are compared without their whitespace, and a line
-//     with no letter or digit in it is not counted). A rebase or a
-//     cherry-pick keeps all of its original; a squash keeps most of each
-//     commit of the branch, less what later commits of the branch rewrote.
-//     A commit that only touches the same file keeps none.
+//  1. The sources are the commits with a note for that file that are no
+//     part of the commit's history, were made before it, and whose change to
+//     the file it keeps: more than half of the lines the source adds to the
+//     file are lines the commit adds to it too (lines are compared without
+//     their whitespace, and a line with no letter or digit in it is not
+//     counted). A rebase or a cherry-pick keeps all of its original; a
+//     squash keeps most of each commit of the branch, less what later
+//     commits of the branch rewrote. A commit that only touches the same
+//     file keeps none.
 //
 //  2. The newest sources are blamed (`git blame`, not looking past the
 //     commit's parent). That says, for every line of the file as the branch
@@ -42,8 +43,8 @@
 // credited only when it is the same line as one a note credits, in the same
 // file, in a commit the new one does not descend from. The commits that
 // hold the originals have to be in the repository: a clone made after the
-// branch was deleted does not have them until they are fetched (`posthook
-// notes carry` fetches them by name).
+// branch was deleted does not have them until they are fetched. Wanted names
+// the ones that are missing, and `posthook notes carry` fetches them.
 package carry
 
 import (
@@ -83,26 +84,10 @@ func Derive(root string, ix *Index, commits []string, files ...string) map[strin
 			return out
 		}
 	}
-	boundary := ShallowBoundary(root)
-	var targets []string
-	for _, sha := range commits {
-		if !ix.Has(sha) && !boundary[sha] {
-			targets = append(targets, sha)
-		}
-	}
-	added := readAdds(root, targets, files)
-	touched := map[string]bool{}
-	for _, sha := range targets {
-		if c := added[sha]; c != nil && len(c.parents) < 2 {
-			for file := range c.files {
-				touched[file] = true
-			}
-		}
-	}
-	if len(touched) == 0 {
+	targets, added, names := targetAdds(root, ix, commits, files)
+	if len(names) == 0 {
 		return out
 	}
-	names := sortedKeys(touched)
 	if len(files) == 0 {
 		sources = ix.Mentioning(names)
 	}
@@ -165,6 +150,58 @@ func Derive(root string, ix *Index, commits []string, files ...string) map[strin
 		}
 	}
 	return out
+}
+
+// targetAdds returns the commits among commits a note can be derived for
+// (no note of their own, and not where a shallow clone was cut, where a
+// commit looks as if it added every line it holds), the lines each adds, and
+// the files they add lines to between them. A merge commit is never derived
+// for: what it brings in is on the commits it merges.
+func targetAdds(root string, ix *Index, commits, files []string) (targets []string, added map[string]*commitAdds, names []string) {
+	boundary := ShallowBoundary(root)
+	for _, sha := range commits {
+		if !ix.Has(sha) && !boundary[sha] {
+			targets = append(targets, sha)
+		}
+	}
+	added = readAdds(root, targets, files)
+	touched := map[string]bool{}
+	for _, sha := range targets {
+		if c := added[sha]; c != nil && len(c.parents) < 2 {
+			for file := range c.files {
+				touched[file] = true
+			}
+		}
+	}
+	return targets, added, sortedKeys(touched)
+}
+
+// Wanted returns the commits Derive would read for commits that are not in
+// the repository: the ones with a note for a file that one of commits adds
+// lines to. A clone made after a branch was merged and deleted does not have
+// the branch's commits, and nothing can be derived from a commit that is not
+// there; these are the ones to fetch by name first. The commits whose notes
+// were written last come first.
+func Wanted(root string, ix *Index, commits []string) []string {
+	if ix.Len() == 0 || len(commits) == 0 {
+		return nil
+	}
+	_, _, names := targetAdds(root, ix, commits, nil)
+	if len(names) == 0 {
+		return nil
+	}
+	absent := Missing(root, ix.Mentioning(names))
+	written := map[string]string{}
+	for _, sha := range absent {
+		written[sha] = ix.Note(sha).written()
+	}
+	sort.SliceStable(absent, func(i, j int) bool {
+		if a, b := written[absent[i]], written[absent[j]]; a != b {
+			return a > b
+		}
+		return absent[i] < absent[j]
+	})
+	return absent
 }
 
 // Attribute credits the lines tip adds over base from the blame of anchors:
