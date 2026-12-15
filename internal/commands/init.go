@@ -13,6 +13,7 @@ import (
 	"github.com/bilanc/posthook/internal/logx"
 	"github.com/bilanc/posthook/internal/notes"
 	"github.com/bilanc/posthook/internal/store"
+	"github.com/bilanc/posthook/internal/wslpath"
 
 	"github.com/spf13/cobra"
 )
@@ -73,6 +74,12 @@ func runInit(binFlag string) error {
 	}
 	for _, r := range results {
 		logx.Infof("  %s", r.Message)
+	}
+	// Inside WSL an editor on Windows can be working in this distribution's
+	// projects; its Copilot agent runs over there and needs a hook of its own
+	// that forwards here (wslhooks.go).
+	if wslEnv, ok := wslpath.Detect(); ok {
+		logx.Infof("  %s", wslBridgeInitLine(wslEnv, binaryPath))
 	}
 	logx.Info("")
 

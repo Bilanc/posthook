@@ -17,6 +17,7 @@ func NewRootCmd() *cobra.Command {
 		newInstallShadowCmd(),
 		newUninstallShadowCmd(),
 		newTrackCmd(),
+		newWSLHooksCmd(),
 		newIngestCmd(),
 		newStatusCmd(),
 		newMetricsCmd(),

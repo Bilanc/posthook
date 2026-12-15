@@ -53,9 +53,27 @@ func DetectCopilot() bool {
 // event and removed from events we no longer register.
 func InstallCopilotHooks(binaryPath string) (Result, error) {
 	path := paths.CopilotHooksPath()
-	before, err := ReadJSONOrEmpty(path)
+	changed, err := mergeCopilotHookFile(path, copilotHookTypes, func() map[string]any {
+		return copilotHookEntry(binaryPath, runtime.GOOS)
+	})
 	if err != nil {
 		return Result{}, err
+	}
+	msg := "GitHub Copilot: already up to date"
+	if changed {
+		msg = fmt.Sprintf("GitHub Copilot: hooks installed in %s", path)
+	}
+	return Result{Changed: changed, Path: path, Message: msg}, nil
+}
+
+// mergeCopilotHookFile makes the Copilot hook file at path carry exactly one
+// posthook entry, built by entry, under each of hookTypes and none under any
+// other event, leaving everything else in the file as it was. It reports
+// whether the file had to be written.
+func mergeCopilotHookFile(path string, hookTypes []string, entry func() map[string]any) (bool, error) {
+	before, err := ReadJSONOrEmpty(path)
+	if err != nil {
+		return false, err
 	}
 	beforeJSON, _ := json.Marshal(before)
 	after := cloneJSON(before)
@@ -66,7 +84,7 @@ func InstallCopilotHooks(binaryPath string) (Result, error) {
 	}
 
 	hooksObj := getOrMakeMap(after, "hooks")
-	for _, hookType := range copilotHookTypes {
+	for _, hookType := range hookTypes {
 		arr, _ := hooksObj[hookType].([]any)
 		kept := make([]any, 0, len(arr)+1)
 		placed := false
@@ -76,13 +94,13 @@ func InstallCopilotHooks(binaryPath string) (Result, error) {
 					continue // duplicate copy of our command
 				}
 				placed = true
-				kept = append(kept, copilotHookEntry(binaryPath, runtime.GOOS)) // refresh in place (binary may have moved)
+				kept = append(kept, entry()) // refresh in place (binary may have moved)
 				continue
 			}
 			kept = append(kept, h)
 		}
 		if !placed {
-			kept = append(kept, copilotHookEntry(binaryPath, runtime.GOOS))
+			kept = append(kept, entry())
 		}
 		hooksObj[hookType] = kept
 	}
@@ -90,23 +108,16 @@ func InstallCopilotHooks(binaryPath string) (Result, error) {
 	// Retire our command from any event this release no longer registers so
 	// upgrades stop firing redundant hooks. User entries under those events stay.
 	for hookType := range hooksObj {
-		if !containsString(copilotHookTypes, hookType) {
+		if !containsString(hookTypes, hookType) {
 			stripCopilotHook(hooksObj, hookType)
 		}
 	}
 
 	afterJSON, _ := json.Marshal(after)
-	changed := string(beforeJSON) != string(afterJSON)
-	if changed {
-		if err := WriteJSONAtomic(path, after); err != nil {
-			return Result{}, err
-		}
+	if string(beforeJSON) == string(afterJSON) {
+		return false, nil
 	}
-	msg := "GitHub Copilot: already up to date"
-	if changed {
-		msg = fmt.Sprintf("GitHub Copilot: hooks installed in %s", path)
-	}
-	return Result{Changed: changed, Path: path, Message: msg}, nil
+	return true, WriteJSONAtomic(path, after)
 }
 
 // copilotHookEntry is one command hook. "command" is Copilot's cross-platform
@@ -169,9 +180,15 @@ func stripCopilotHook(hooksObj map[string]any, hookType string) {
 // carrying someone else's entries is rewritten without ours. A missing file
 // is a no-op.
 func UninstallCopilotHooks() (Result, error) {
-	path := paths.CopilotHooksPath()
+	return removeCopilotHookFile(paths.CopilotHooksPath(), "GitHub Copilot")
+}
+
+// removeCopilotHookFile takes posthook's entries out of the Copilot hook file
+// at path, as UninstallCopilotHooks describes. label names the file's owner
+// in the messages.
+func removeCopilotHookFile(path, label string) (Result, error) {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return Result{Path: path, Message: "GitHub Copilot: no hooks file, nothing to remove"}, nil
+		return Result{Path: path, Message: label + ": no hooks file, nothing to remove"}, nil
 	}
 	before, err := ReadJSONOrEmpty(path)
 	if err != nil {
@@ -192,7 +209,7 @@ func UninstallCopilotHooks() (Result, error) {
 
 	afterJSON, _ := json.Marshal(after)
 	if string(beforeJSON) == string(afterJSON) {
-		return Result{Path: path, Message: "GitHub Copilot: no posthook hooks found"}, nil
+		return Result{Path: path, Message: label + ": no posthook hooks found"}, nil
 	}
 
 	onlyVersion := true
@@ -206,12 +223,12 @@ func UninstallCopilotHooks() (Result, error) {
 		if err := os.Remove(path); err != nil {
 			return Result{}, err
 		}
-		return Result{Changed: true, Path: path, Message: fmt.Sprintf("GitHub Copilot: hooks removed; deleted %s (nothing else was in it)", path)}, nil
+		return Result{Changed: true, Path: path, Message: fmt.Sprintf("%s: hooks removed; deleted %s (nothing else was in it)", label, path)}, nil
 	}
 	if err := WriteJSONAtomic(path, after); err != nil {
 		return Result{}, err
 	}
-	return Result{Changed: true, Path: path, Message: fmt.Sprintf("GitHub Copilot: hooks removed from %s", path)}, nil
+	return Result{Changed: true, Path: path, Message: fmt.Sprintf("%s: hooks removed from %s", label, path)}, nil
 }
 
 func containsString(list []string, s string) bool {
