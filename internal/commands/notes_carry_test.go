@@ -364,6 +364,81 @@ func TestNotesCarryWithoutTheOriginals(t *testing.T) {
 	}
 }
 
+// A squash commit that gives a file a new name and adds to it becomes the
+// original of a later commit: the same change picked onto a release branch,
+// after the host has dropped the commits of the merged branch. The note
+// carry wrote for the squash commit is then all there is to derive from. The
+// squash commit has to be read as git shows it whole, adding the new lines
+// to the file: asked about the new name alone, git shows it adding every
+// line of the file, and the pick no longer looks like it.
+func TestNotesCarryAfterAPickOfASquashThatRenamesAFile(t *testing.T) {
+	home := blameHome(t)
+	repo, remote := blameRepo(t, home, "ci-rename")
+	host := newGitHost(t, home, remote)
+
+	// A file nobody's agent wrote, on main and on a release branch.
+	byHand := "<?php\n\nclass Price\n{\n    public function net(): int\n    {\n        return 100;\n    }\n\n" +
+		"    public function tax(): int\n    {\n        return 20;\n    }\n}\n"
+	blameWrite(t, filepath.Join(repo, "Model/Price.php"), byHand)
+	blameGit(t, repo, "add", "-A")
+	blameGit(t, repo, "commit", "-q", "-m", "Add Price")
+	blameGit(t, repo, "push", "-q", "origin", "main", "main:refs/heads/release")
+
+	// On a branch the file is renamed by hand, then the agent adds to it.
+	blameGit(t, repo, "checkout", "-q", "-b", "feature")
+	blameGit(t, repo, "mv", "Model/Price.php", "Model/Amount.php")
+	commitRecorded(t, repo, "Rename Price to Amount")
+	agentEdit(t, "ci-ren", repo, "Model/Amount.php", "        return 20;\n    }\n",
+		"        return 20;\n    }\n\n    public function gross(): int\n    {\n        return $this->net() + $this->tax();\n    }\n")
+	original := commitRecorded(t, repo, "Add gross()")
+	blameGit(t, repo, "push", "-q", "origin", "feature")
+	if err := notes.Push(repo, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	wantAILines(t, "blame on the branch", aiLines(t, repo, "Model/Amount.php"), "ci-ren", 14, 15, 16, 17, 18)
+
+	// The merge request is squashed into main, and the job carries the note.
+	host.keepMergeRequest("feature", "1")
+	host.commitOnMain("README.md", "# ci-rename\n\nmoved on\n", "main moves")
+	squash := host.squashMerge("feature")
+	if status := host.git("show", "--format=", "-M", "--name-status", squash); !strings.HasPrefix(status, "R") {
+		t.Fatalf("test setup: git does not show the squash commit as renaming the file: %q", status)
+	}
+	if done := carryIn(t, ciClone(t, remote), carryOptions{}); len(done) != 1 || done[0].sha != squash || done[0].lines != 5 {
+		t.Fatalf("carried %+v on main, want the squash commit with 5 lines", done)
+	}
+
+	// The host drops the branch's commits. Later the squash commit is
+	// picked onto the release branch.
+	blameGit(t, remote, "update-ref", "-d", "refs/merge-requests/1/head")
+	blameGit(t, remote, "gc", "-q", "--prune=now")
+	host.git("fetch", "-q", "origin")
+	host.git("checkout", "-q", "-b", "release", "origin/release")
+	before := host.git("rev-parse", "HEAD")
+	host.git("cherry-pick", squash)
+	picked := host.git("rev-parse", "HEAD")
+	host.git("push", "-q", "origin", "release")
+
+	// The job of that push looks at the commits pushed, so the file's old
+	// name is no part of what it asks git about.
+	ci := ciClone(t, remote, "--branch", "release")
+	done := carryIn(t, ci, carryOptions{commits: before + ".." + picked})
+	if hasObject(ci, original) {
+		t.Fatal("test setup: the host still handed the branch's commit out")
+	}
+	if len(done) != 1 || done[0].sha != picked || done[0].lines != 5 {
+		t.Fatalf("carried %+v on the release branch, want the picked commit with 5 lines", done)
+	}
+	if note := readNote(t, remote, picked); len(note.Carried) != 1 || note.Carried[0] != squash {
+		t.Errorf("the pushed note carries %v, want the squash commit [%s]", note.Carried, squash)
+	}
+
+	mate := teammateClone(t, remote)
+	wantAILines(t, "a teammate's blame on main", aiLines(t, mate, "Model/Amount.php"), "ci-ren", 14, 15, 16, 17, 18)
+	blameGit(t, mate, "checkout", "-q", "release")
+	wantAILines(t, "a teammate's blame on the release branch", aiLines(t, mate, "Model/Amount.php"), "ci-ren", 14, 15, 16, 17, 18)
+}
+
 // captureStdout returns what fn printed to standard output.
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()

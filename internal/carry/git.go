@@ -32,6 +32,29 @@ type commitAdds struct {
 	at      int64 // committer time
 	parents []string
 	files   map[string][]addedLine
+	// arrived are the files the diff shows as new under their name: created,
+	// or renamed to it from another file of the same diff.
+	arrived map[string]bool
+}
+
+// settle makes what a diff limited to some files says the commit adds the
+// same as what its whole diff says, given the whole diff.
+//
+// The two differ only for a file that is new under its name. git looks for
+// what a new file was renamed from among the files of the diff it is asked
+// for. Asked for one name, it finds nothing, and a file the commit renamed
+// and edited comes out as added from its first line to its last; asked for
+// several, it can pair two of them that the whole diff pairs otherwise. A
+// file that was there before under the same name is no part of that, and
+// its lines are the same in both.
+func (c *commitAdds) settle(whole *commitAdds) {
+	for file := range c.arrived {
+		if lines, ok := whole.files[file]; ok {
+			c.files[file] = lines
+		} else {
+			delete(c.files, file)
+		}
+	}
 }
 
 // diffOptions fix how git writes the diffs parseAdds reads, whatever the
@@ -49,9 +72,37 @@ var diffOptions = []string{
 var hunkRE = regexp.MustCompile(`^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
 // readAdds returns the lines each of shas adds, limited to files when any
-// are named, in one git call. A commit git does not have is left out. A
-// merge adds nothing here: its lines came in with its parents.
+// are named. A commit git does not have is left out. A merge adds nothing
+// here: its lines came in with its parents.
+//
+// What a commit adds to a file is the same whether files are named or not
+// (settle): the commits in which a named file is new under its name are read
+// a second time, whole. There are few of those, a file is not created often.
 func readAdds(root string, shas, files []string) map[string]*commitAdds {
+	adds := logAdds(root, shas, files)
+	if len(files) == 0 {
+		return adds
+	}
+	var again []string
+	for _, sha := range shas {
+		// A commit without a parent deletes nothing a file could have been
+		// renamed from.
+		if c := adds[sha]; c != nil && len(c.arrived) > 0 && len(c.parents) > 0 {
+			again = append(again, sha)
+		}
+	}
+	whole := logAdds(root, again, nil)
+	for _, sha := range again {
+		if w := whole[sha]; w != nil {
+			adds[sha].settle(w)
+		}
+	}
+	return adds
+}
+
+// logAdds is readAdds as git answers it in one call: for the files named,
+// each commit's diff of those files alone.
+func logAdds(root string, shas, files []string) map[string]*commitAdds {
 	if len(shas) == 0 {
 		return nil
 	}
@@ -84,6 +135,9 @@ func readAdds(root string, shas, files []string) map[string]*commitAdds {
 
 // parseAdds reads `git log --format=%x00%H %ct %P -p` (diffOptions).
 //
+// A file's lines come after its "+++ " line. Before that, "--- /dev/null"
+// says the file was not there, and "rename to" that it had another name.
+//
 // A hunk's lines are counted off from its header, so a line of content that
 // happens to look like a header ("+++ b/x" is how the added line "++ b/x"
 // prints) is never taken for one. diffOptions ask for hunks without context;
@@ -92,7 +146,7 @@ func readAdds(root string, shas, files []string) map[string]*commitAdds {
 func parseAdds(out []byte) map[string]*commitAdds {
 	adds := map[string]*commitAdds{}
 	var cur *commitAdds
-	file := ""
+	file, created := "", false // created: the file was not there before
 	oldLeft, newLeft, number := 0, 0, 0
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
@@ -105,10 +159,10 @@ func parseAdds(out []byte) map[string]*commitAdds {
 				cur = nil
 				continue
 			}
-			cur = &commitAdds{sha: fields[0], parents: fields[2:], files: map[string][]addedLine{}}
+			cur = &commitAdds{sha: fields[0], parents: fields[2:], files: map[string][]addedLine{}, arrived: map[string]bool{}}
 			cur.at, _ = strconv.ParseInt(fields[1], 10, 64)
 			adds[cur.sha] = cur
-			file, oldLeft, newLeft = "", 0, 0
+			file, created, oldLeft, newLeft = "", false, 0, 0
 		case cur == nil:
 		case oldLeft > 0 && strings.HasPrefix(line, "-"):
 			oldLeft--
@@ -126,9 +180,15 @@ func parseAdds(out []byte) map[string]*commitAdds {
 			newLeft--
 			number++
 		case strings.HasPrefix(line, "diff --git "):
-			file, oldLeft, newLeft = "", 0, 0
+			file, created, oldLeft, newLeft = "", false, 0, 0
+		case strings.HasPrefix(line, "rename to "):
+			cur.arrived[plainPath(line[len("rename to "):])] = true
+		case line == "--- /dev/null":
+			created = true
 		case strings.HasPrefix(line, "+++ "):
-			file = diffPath(line[4:])
+			if file = diffPath(line[4:]); file != "" && created {
+				cur.arrived[file] = true
+			}
 		case strings.HasPrefix(line, "@@"):
 			m := hunkRE.FindStringSubmatch(line)
 			if m == nil {
@@ -222,7 +282,7 @@ func blameRange(root, base, tip, file string) (lines []blamedLine, ok bool) {
 			case "boundary":
 				ci.boundary = true
 			case "filename":
-				ci.path = blamePath(value)
+				ci.path = plainPath(value)
 			}
 		}
 		if i >= len(rows) {
@@ -234,11 +294,12 @@ func blameRange(root, base, tip, file string) (lines []blamedLine, ok bool) {
 	return lines, true
 }
 
-// blamePath reads the name `git blame --porcelain` gives a file: the name as
-// it is, or in quotes with its bytes escaped the way C escapes them when git
-// finds something in it to escape (a quote, a tab, and under core.quotePath
-// every byte that is not ASCII).
-func blamePath(name string) string {
+// plainPath reads a file's name where git prints nothing but the name: the
+// "filename" of `git blame --porcelain`, the "rename to" of a diff. It is the
+// name as it is, or in quotes with its bytes escaped the way C escapes them
+// when git finds something in it to escape (a quote, a tab, and under
+// core.quotePath every byte that is not ASCII).
+func plainPath(name string) string {
 	if strings.HasPrefix(name, `"`) {
 		if unquoted, err := strconv.Unquote(name); err == nil {
 			return unquoted

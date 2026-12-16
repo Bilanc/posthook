@@ -251,24 +251,33 @@ func Attribute(root string, ix *Index, commit, base, tip string, anchors []strin
 	return credit.note(commit)
 }
 
-// diffAdds returns the lines tip adds over base, per file.
+// diffAdds returns the lines tip adds over base, per file: the same for a
+// file whether files are named or not, as readAdds does it.
 func diffAdds(root, base, tip string, files []string) map[string][]addedLine {
 	if base == "" || tip == "" {
 		return nil
 	}
-	args := []string{"--literal-pathspecs", "-c", "core.quotePath=false", "diff"}
-	args = append(append(args, diffOptions...), base, tip, "--")
-	args = append(args, files...)
-	out, err := gitx.Output(root, args...)
-	if err != nil {
+	read := func(files []string) *commitAdds {
+		args := []string{"--literal-pathspecs", "-c", "core.quotePath=false", "diff"}
+		args = append(append(args, diffOptions...), base, tip, "--")
+		args = append(args, files...)
+		out, err := gitx.Output(root, args...)
+		if err != nil {
+			return nil
+		}
+		// The same reader as for `git log -p`, under one made-up commit.
+		return parseAdds(append([]byte("\x00diff 0\n"), out...))["diff"]
+	}
+	c := read(files)
+	if c == nil {
 		return nil
 	}
-	// The same reader as for `git log -p`, under one made-up commit.
-	parsed := parseAdds(append([]byte("\x00diff 0\n"), out...))
-	if c := parsed["diff"]; c != nil {
-		return c.files
+	if len(files) > 0 && len(c.arrived) > 0 {
+		if whole := read(nil); whole != nil {
+			c.settle(whole)
+		}
 	}
-	return nil
+	return c.files
 }
 
 // candidate is a commit with a note for a file and the lines it adds to the

@@ -931,3 +931,213 @@ func TestAFileWhoseNameGitQuotes(t *testing.T) {
 		})
 	}
 }
+
+// lines12 is a file long enough that git still sees it as the same file
+// after a few lines are added and it is given another name.
+var lines12 = []string{
+	"alpha one", "beta two", "gamma three", "delta four", "epsilon five", "zeta six",
+	"eta seven", "theta eight", "iota nine", "kappa ten", "lambda eleven", "mu twelve",
+}
+
+// An original that renames a file and edits it in the same commit. Asked
+// about the whole commit, git says it adds the edited lines to the new name;
+// asked about the new name alone, git cannot see where the file came from
+// and says the commit adds every line of it. The originals are read with the
+// files named and the commit made from them without, so the two no longer
+// looked alike, and `notes carry` wrote a note without the file.
+func TestAFileTheOriginalRenamesAndEdits(t *testing.T) {
+	for _, how := range []string{"squash", "cherry-pick"} {
+		t.Run(how, func(t *testing.T) {
+			r := newRepo(t)
+			r.write("old.txt", lines12...)
+			r.write("other.txt", "other one", "other two")
+			r.commit("init")
+			r.git("checkout", "-q", "-b", "feature")
+			r.git("mv", "old.txt", "new.txt")
+			r.write("new.txt", with(lines12, "agent one", "agent two")...)
+			r.write("other.txt", "other one", "agent in other", "other two")
+			s1 := r.commit("rename and edit")
+			r.note(s1, "s1", "new.txt:13-14 other.txt:2")
+			// What the test is about: git's two answers for the original.
+			if whole, alone := len(gitAdded(r, s1, "new.txt", false)), len(gitAdded(r, s1, "new.txt", true)); whole != 2 || alone != 14 {
+				t.Fatalf("test setup: git shows %d added lines in the whole commit and %d for the file alone, want 2 and 14", whole, alone)
+			}
+
+			var target string
+			if how == "squash" {
+				target = r.squash("feature")
+			} else {
+				target = r.pick(s1)
+			}
+			r.expect("whole commit", r.derived([]string{target})[target],
+				join(want("s1", "new.txt", 13, 14), want("s1", "other.txt", 2)))
+			r.expect("new.txt alone", r.derived([]string{target}, "new.txt")[target], want("s1", "new.txt", 13, 14))
+
+			// Read with the file named or not, a commit adds the same lines.
+			for _, sha := range []string{s1, target} {
+				whole := readAdds(r.dir, []string{sha}, nil)[sha]
+				alone := readAdds(r.dir, []string{sha}, []string{"new.txt"})[sha]
+				if whole == nil || alone == nil || len(whole.files["new.txt"]) != 2 || !reflect.DeepEqual(alone.files["new.txt"], whole.files["new.txt"]) {
+					t.Errorf("%s adds to new.txt, read alone: %+v, read whole: %+v", sha[:7], alone, whole)
+				}
+			}
+		})
+	}
+}
+
+// gitAdded is the lines git shows sha adding to file ("+" lines of the
+// patch), in the whole commit's diff or in the diff of the file alone.
+func gitAdded(r *testRepo, sha, file string, alone bool) []string {
+	r.t.Helper()
+	args := []string{"show", "--format=", "-M", "--unified=0", sha}
+	if alone {
+		args = append(args, "--", file)
+	}
+	var added []string
+	in := false
+	for _, line := range strings.Split(r.git(args...), "\n") {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			in = strings.HasSuffix(line, " b/"+file)
+		case in && strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++ "):
+			added = append(added, line[1:])
+		}
+	}
+	return added
+}
+
+// The lines an earlier commit of the branch wrote under the old name are
+// reached through the rename, as `git blame` reaches them, when a commit
+// with a note for the new name leads there. Without one, nothing says the
+// file is worth looking at: its lines are not carried.
+func TestARenameOnTheBranchKeepsWhatWasWrittenBeforeIt(t *testing.T) {
+	early := with(lines12, "agent early one", "agent early two")
+	start := func(t *testing.T) (r *testRepo, s0 string) {
+		r = newRepo(t)
+		r.write("old.txt", lines12...)
+		r.commit("init")
+		r.git("checkout", "-q", "-b", "feature")
+		r.write("old.txt", early...)
+		s0 = r.commit("agent, under the old name")
+		r.note(s0, "s0", "old.txt:13-14")
+		return r, s0
+	}
+	check := func(r *testRepo, wanted []string) {
+		r.t.Helper()
+		squash := r.squash("feature")
+		r.expect("whole commit", r.derived([]string{squash})[squash], wanted)
+		r.expect("new.txt alone", r.derived([]string{squash}, "new.txt")[squash], wanted)
+	}
+
+	t.Run("the agent renames and goes on, in one commit", func(t *testing.T) {
+		r, _ := start(t)
+		r.git("mv", "old.txt", "new.txt")
+		r.write("new.txt", with(early, "agent late")...)
+		s1 := r.commit("agent renames and goes on")
+		r.note(s1, "s1", "new.txt:15")
+		check(r, join(want("s0", "new.txt", 13, 14), want("s1", "new.txt", 15)))
+	})
+	t.Run("renamed by hand, then the agent goes on", func(t *testing.T) {
+		r, _ := start(t)
+		r.git("mv", "old.txt", "new.txt")
+		r.commit("rename, by hand")
+		r.write("new.txt", with(early, "agent late")...)
+		s1 := r.commit("agent goes on")
+		r.note(s1, "s1", "new.txt:15")
+		check(r, join(want("s0", "new.txt", 13, 14), want("s1", "new.txt", 15)))
+	})
+	t.Run("renamed by hand, and no note names the new file", func(t *testing.T) {
+		r, _ := start(t)
+		r.git("mv", "old.txt", "new.txt")
+		r.commit("rename, by hand")
+		check(r, nil)
+	})
+}
+
+// A file that only changes its name adds no line, whichever way it is asked
+// about. A line that left the file on the branch and came back is no line
+// the branch adds, and is not credited to the commit that put it back: not
+// by a squash of the branch, and not by the branch's net change.
+func TestARenamedFileAddsOnlyWhatItsDiffAdds(t *testing.T) {
+	r := newRepo(t)
+	r.write("old.txt", lines12...)
+	r.commit("init")
+	r.git("checkout", "-q", "-b", "feature")
+	r.git("mv", "old.txt", "new.txt")
+	r.write("new.txt", lines12[:11]...)
+	r.commit("rename, and a line is dropped by hand")
+	r.write("new.txt", lines12...)
+	s2 := r.commit("the agent puts the line back")
+	r.note(s2, "s2", "new.txt:12")
+	mergeBase := r.git("merge-base", "main", "feature")
+	squash := r.squash("feature")
+
+	for _, files := range [][]string{nil, {"new.txt"}} {
+		if got := r.derived([]string{squash}, files...)[squash]; len(got) != 0 {
+			t.Errorf("derived %v for a squash that only renames (files: %v)", got, files)
+		}
+		if n := Attribute(r.dir, LoadIndex(r.dir), s2, mergeBase, s2, []string{s2}, files...); n != nil {
+			t.Errorf("the branch's net change is credited %v for a file it only renames (files: %v)", flatten(n), files)
+		}
+	}
+}
+
+// The parser says which files a diff shows as new under their name: the
+// ones that were not there, and the ones that had another name.
+func TestParseAddsMarksFilesNewUnderTheirName(t *testing.T) {
+	out := "\x00aaaa 100 bbbb\n\n" +
+		"diff --git a/made.txt b/made.txt\nnew file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/made.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n" +
+		"diff --git a/was.txt b/now here.txt\nsimilarity index 90%\nrename from was.txt\nrename to now here.txt\nindex 1..2 100644\n--- a/was.txt\n+++ b/now here.txt\t\n@@ -3,0 +4 @@\n+more\n" +
+		// A name with a quote in it comes in quotes, the quote escaped.
+		`diff --git a/q.txt "b/say\"hi\".txt"` + "\nsimilarity index 100%\nrename from q.txt\n" + `rename to "say\"hi\".txt"` + "\n" +
+		// A line that is taken out and reads like a header is a line.
+		"diff --git a/kept.txt b/kept.txt\nindex 1..2 100644\n--- a/kept.txt\n+++ b/kept.txt\n@@ -1,2 +1,2 @@\n--- /dev/null\n-rename to kept.txt\n+rename to other.txt\n+last\n" +
+		"diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\nindex 1..0\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n"
+	adds := parseAdds([]byte(out))["aaaa"]
+	if adds == nil {
+		t.Fatal("no commit read")
+	}
+	if got, wanted := sortedKeys(adds.arrived), []string{"made.txt", "now here.txt", `say"hi".txt`}; !reflect.DeepEqual(got, wanted) {
+		t.Errorf("new under their name: %q, want %q", got, wanted)
+	}
+	counts := map[string]int{}
+	for file, lines := range adds.files {
+		counts[file] = len(lines)
+	}
+	if wanted := map[string]int{"made.txt": 2, "now here.txt": 1, "kept.txt": 2}; !reflect.DeepEqual(counts, wanted) {
+		t.Errorf("added lines per file: %v, want %v", counts, wanted)
+	}
+}
+
+// Named together, two files can look like a rename of one into the other
+// where the commit's whole diff pairs the old one with a third. What the
+// commit adds is what its whole diff says.
+func TestFilesNamedTogetherAreNotPairedOnTheirOwn(t *testing.T) {
+	r := newRepo(t)
+	r.write("a.txt", lines12...)
+	r.commit("init")
+	r.git("rm", "-q", "a.txt")
+	r.write("c.txt", lines12...)                                    // a.txt, moved as it is
+	r.write("b.txt", with(lines12, "b one", "b two", "b three")...) // much like a.txt
+	sha := r.commit("a becomes c, and b is new")
+
+	whole := readAdds(r.dir, []string{sha}, nil)[sha]
+	if whole == nil || len(whole.files["b.txt"]) != 15 || len(whole.files["c.txt"]) != 0 {
+		t.Fatalf("test setup: the whole diff has %+v, want b.txt added whole and c.txt as a rename", whole)
+	}
+	if alone := gitAdded(r, sha, "b.txt", false); len(alone) != 15 {
+		t.Fatalf("test setup: git shows %d lines added to b.txt in the whole commit", len(alone))
+	}
+	if out := r.git("show", "--format=", "-M", "--name-status", sha, "--", "a.txt", "b.txt"); !strings.HasPrefix(out, "R") {
+		t.Fatalf("test setup: named together, git does not pair a.txt with b.txt: %q", out)
+	}
+	for _, files := range [][]string{{"b.txt"}, {"a.txt", "b.txt"}, {"a.txt", "b.txt", "c.txt"}} {
+		got := readAdds(r.dir, []string{sha}, files)[sha]
+		if got == nil || !reflect.DeepEqual(got.files["b.txt"], whole.files["b.txt"]) {
+			t.Errorf("with %v named, the commit adds %d line(s) to b.txt, want all 15", files, len(got.files["b.txt"]))
+		}
+		if len(got.files["c.txt"]) != 0 {
+			t.Errorf("with %v named, the commit adds %d line(s) to c.txt, which it only renames", files, len(got.files["c.txt"]))
+		}
+	}
+}
