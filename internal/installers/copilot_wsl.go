@@ -136,13 +136,22 @@ func CopilotWSLBridgePath(windowsHome string) string {
 }
 
 // DetectCopilotOnWindows reports whether GitHub Copilot has been used on the
-// Windows side: Copilot CLI and VS Code leave %USERPROFILE%\.copilot, the
-// JetBrains plugin %LOCALAPPDATA%\github-copilot.
+// Windows side: Copilot CLI leaves %USERPROFILE%\.copilot, the JetBrains
+// plugin %LOCALAPPDATA%\github-copilot, and VS Code's Copilot Chat
+// globalStorage\github.copilot-chat in its user directory under %APPDATA%.
+// VS Code is not known to create .copilot by itself, so it is looked for
+// where DetectCopilot finds it on Windows itself; as there, a VS Code with no
+// Copilot Chat does not count. Both AppData directories are taken at their
+// default places under the profile.
 func DetectCopilotOnWindows(windowsHome string) bool {
-	for _, dir := range []string{
+	dirs := []string{
 		filepath.Join(windowsHome, ".copilot"),
 		filepath.Join(windowsHome, "AppData", "Local", "github-copilot"),
-	} {
+	}
+	for _, product := range []string{"Code", "Code - Insiders"} {
+		dirs = append(dirs, filepath.Join(windowsHome, "AppData", "Roaming", product, "User", "globalStorage", "github.copilot-chat"))
+	}
+	for _, dir := range dirs {
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
 			return true
 		}

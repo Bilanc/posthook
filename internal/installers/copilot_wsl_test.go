@@ -217,6 +217,25 @@ func TestDetectCopilotOnWindows(t *testing.T) {
 	if !DetectCopilotOnWindows(other) {
 		t.Error("Copilot CLI's directory should count")
 	}
+
+	// VS Code alone: it is Copilot Chat's own directory that counts, in the
+	// stable build or Insiders, not the editor being installed.
+	for _, product := range []string{"Code", "Code - Insiders"} {
+		vscode := t.TempDir()
+		userDir := filepath.Join(vscode, "AppData", "Roaming", product, "User")
+		if err := os.MkdirAll(filepath.Join(userDir, "globalStorage"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if DetectCopilotOnWindows(vscode) {
+			t.Errorf("%s with no Copilot Chat should not count", product)
+		}
+		if err := os.MkdirAll(filepath.Join(userDir, "globalStorage", "github.copilot-chat"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !DetectCopilotOnWindows(vscode) {
+			t.Errorf("Copilot Chat's directory in %s should count", product)
+		}
+	}
 }
 
 // --- A repository's .github/hooks --------------------------------------------
