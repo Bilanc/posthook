@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -48,6 +49,9 @@ const (
 	copilotRepoHooksRel  = ".github/hooks/posthook.json"
 	copilotExcludeLine   = "/" + copilotRepoHooksRel
 	copilotExcludeHeader = "# posthook: this machine's Copilot hook file (posthook wsl-hooks --repo)"
+	// copilotViaRepo is what a repository's hook file tells ingest about
+	// itself (`posthook ingest --via`).
+	copilotViaRepo = "repo"
 )
 
 // WSLBridge is the distribution a Windows-side hook forwards into.
@@ -105,6 +109,106 @@ func (b WSLBridge) PowerShell() string {
 	return strings.Join(words, " ") + " ingest --agent " + copilotAgentSlug
 }
 
+// repoPowerShell is PowerShell for a repository's hook file, which says that
+// it is one. An editor that reads both hook files delivers every tool call
+// twice, and ingest can only tell that from two calls that look alike by
+// knowing which file each delivery came through.
+func (b WSLBridge) repoPowerShell() string {
+	return b.PowerShell() + " --via " + copilotViaRepo
+}
+
+// check refuses a bridge posthook could not look after. It finds its own
+// entries by the command they run, which has to be a binary named posthook: a
+// hook to anything else could be written, but never refreshed, tested or
+// removed again.
+func (b WSLBridge) check(label string) error {
+	if b.Binary == "" {
+		return errors.New(label + ": no posthook binary path to forward to")
+	}
+	if !IsPosthookCommand(b.PowerShell(), copilotAgentSlug) || !IsPosthookCommand(b.Command(), copilotAgentSlug) {
+		return fmt.Errorf("%s: the binary to forward to has to be named posthook, and %s is not: posthook finds its own hook by that name, and could not update, test or remove this one", label, b.Binary)
+	}
+	return nil
+}
+
+// powerShellQuotes are the characters PowerShell reads as a single quote,
+// which powerShellQuote doubles inside a quoted word.
+const powerShellQuotes = "'‘’‚‛"
+
+// splitPowerShellWords splits a command made of bare words and single-quoted
+// ones, the two kinds PowerShell writes, and takes the quoting off.
+func splitPowerShellWords(line string) ([]string, bool) {
+	var words []string
+	rs := []rune(line)
+	for i := 0; i < len(rs); {
+		if rs[i] == ' ' {
+			i++
+			continue
+		}
+		var w strings.Builder
+		if rs[i] != '\'' {
+			for ; i < len(rs) && rs[i] != ' '; i++ {
+				if strings.ContainsRune(powerShellQuotes, rs[i]) {
+					return nil, false
+				}
+				w.WriteRune(rs[i])
+			}
+			words = append(words, w.String())
+			continue
+		}
+		closed := false
+		for i++; i < len(rs) && !closed; {
+			r := rs[i]
+			switch {
+			case !strings.ContainsRune(powerShellQuotes, r):
+				w.WriteRune(r)
+				i++
+			case i+1 < len(rs) && rs[i+1] == r:
+				w.WriteRune(r)
+				i += 2
+			case r == '\'':
+				closed = true
+				i++
+			default:
+				return nil, false
+			}
+		}
+		if !closed {
+			return nil, false
+		}
+		words = append(words, w.String())
+	}
+	return words, true
+}
+
+// bridgeFromPowerShell reads a forwarding command back into the bridge that
+// wrote it. ok is false for anything but a line posthook writes itself,
+// character for character: `posthook wsl-hooks --test` runs the line as it
+// stands, and a command that merely mentions posthook could do anything.
+func bridgeFromPowerShell(line string) (b WSLBridge, ok bool) {
+	words, split := splitPowerShellWords(line)
+	if !split || len(words) == 0 || words[0] != "wsl.exe" {
+		return WSLBridge{}, false
+	}
+	i := 1
+	if i+1 < len(words) && words[i] == "-d" {
+		b.Distro = words[i+1]
+		i += 2
+	}
+	if i+1 < len(words) && words[i] == "-u" {
+		b.User = words[i+1]
+		i += 2
+	}
+	if i+1 >= len(words) || words[i] != "-e" {
+		return WSLBridge{}, false
+	}
+	b.Binary = words[i+1]
+	if b.check("") != nil || (line != b.PowerShell() && line != b.repoPowerShell()) {
+		return WSLBridge{}, false
+	}
+	return b, true
+}
+
 // userEntry is the hook entry for the Windows user's hook directory, which
 // only Windows programs read.
 func (b WSLBridge) userEntry() map[string]any {
@@ -124,7 +228,7 @@ func (b WSLBridge) repoEntry() map[string]any {
 	return map[string]any{
 		"type":       "command",
 		"bash":       ":",
-		"powershell": b.PowerShell(),
+		"powershell": b.repoPowerShell(),
 		"timeoutSec": copilotHookTimeoutSec,
 	}
 }
@@ -162,8 +266,8 @@ func DetectCopilotOnWindows(windowsHome string) bool {
 // InstallCopilotWSLBridge writes the forwarding hook into the Windows user's
 // Copilot hook directory.
 func InstallCopilotWSLBridge(windowsHome string, b WSLBridge) (Result, error) {
-	if b.Binary == "" {
-		return Result{}, errors.New("GitHub Copilot on Windows: no posthook binary path to forward to")
+	if err := b.check("GitHub Copilot on Windows"); err != nil {
+		return Result{}, err
 	}
 	path := CopilotWSLBridgePath(windowsHome)
 	changed, err := mergeCopilotHookFile(path, copilotBridgeHookTypes, b.userEntry)
@@ -208,25 +312,40 @@ func CopilotRepoHooksPath(repoRoot string) string {
 // The file names this machine's distribution, user and binary, so it is
 // not something to commit: it is added to the repository's own
 // .git/info/exclude, and a repository that already tracks a file of that
-// name is left alone.
+// name is left alone. So is one whose own ignore rules bring the file back
+// in, since git would then offer it for commit whatever info/exclude says.
+// The rule is settled before the file is written, so a refusal leaves no
+// hook file behind.
 func InstallCopilotRepoHooks(repoRoot string, b WSLBridge) (Result, error) {
-	if b.Binary == "" {
-		return Result{}, errors.New("GitHub Copilot repository hooks: no posthook binary path to forward to")
+	if err := b.check("GitHub Copilot repository hooks"); err != nil {
+		return Result{}, err
 	}
 	if gitx.FindRepoRoot(repoRoot) == "" {
 		return Result{}, fmt.Errorf("%s is not inside a git repository", repoRoot)
 	}
 	path := CopilotRepoHooksPath(repoRoot)
-	if copilotRepoHooksTracked(repoRoot) {
+	if CopilotRepoHooksCommitted(repoRoot) {
 		return Result{}, fmt.Errorf("%s is committed in this repository; posthook will not overwrite a shared hook file", path)
-	}
-	changed, err := mergeCopilotHookFile(path, copilotBridgeHookTypes, b.repoEntry)
-	if err != nil {
-		return Result{}, err
 	}
 	excluded, err := setCopilotRepoExclude(repoRoot, true)
 	if err != nil {
-		return Result{}, fmt.Errorf("wrote %s but could not keep it out of git: %w", path, err)
+		return Result{}, fmt.Errorf("could not keep %s out of git, so it was not written: %w", path, err)
+	}
+	undoExclude := func() {
+		if excluded {
+			_, _ = setCopilotRepoExclude(repoRoot, false)
+		}
+	}
+	if rule, reincluded := copilotRepoHooksReincluded(repoRoot); reincluded {
+		undoExclude()
+		return Result{}, fmt.Errorf("%s was not written: this repository's ignore rule %s brings it back in, so git would offer it for commit, and it names this machine's distribution, user and binary", path, rule)
+	}
+	changed, err := mergeCopilotHookFile(path, copilotBridgeHookTypes, b.repoEntry)
+	if err != nil {
+		if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+			undoExclude()
+		}
+		return Result{}, err
 	}
 	msg := "GitHub Copilot repository hooks: already up to date"
 	if changed || excluded {
@@ -240,7 +359,7 @@ func InstallCopilotRepoHooks(repoRoot string, b WSLBridge) (Result, error) {
 // committed hook file is not posthook's and is left alone.
 func UninstallCopilotRepoHooks(repoRoot string) (Result, error) {
 	path := CopilotRepoHooksPath(repoRoot)
-	if copilotRepoHooksTracked(repoRoot) {
+	if CopilotRepoHooksCommitted(repoRoot) {
 		return Result{Path: path, Message: "GitHub Copilot repository hooks: the file is committed, left alone"}, nil
 	}
 	res, err := removeCopilotHookFile(path, "GitHub Copilot repository hooks")
@@ -257,6 +376,11 @@ func UninstallCopilotRepoHooks(repoRoot string) (Result, error) {
 	// The exclude line goes whether or not the file does. A file that was
 	// there before posthook merged into it is the user's alone again once
 	// posthook's entries are out, and git has to show it to them as it did.
+	// It stays while another working tree of the repository still has
+	// posthook's hook file: they all share one info/exclude.
+	if copilotHookInAWorktree(repoRoot) {
+		return res, nil
+	}
 	if unexcluded, err := setCopilotRepoExclude(repoRoot, false); err == nil && unexcluded {
 		res.Changed = true
 		if !fileGone {
@@ -266,15 +390,70 @@ func UninstallCopilotRepoHooks(repoRoot string) (Result, error) {
 	return res, nil
 }
 
-// copilotRepoHooksTracked reports whether the repository has the hook file
-// under version control.
-func copilotRepoHooksTracked(repoRoot string) bool {
+// CopilotRepoHooksCommitted reports whether the repository has the hook file
+// under version control. Such a file came with the repository: it is not the
+// one posthook writes, and is neither changed nor run.
+func CopilotRepoHooksCommitted(repoRoot string) bool {
 	_, err := gitx.Output(repoRoot, "ls-files", "--error-unmatch", "--", copilotRepoHooksRel)
 	return err == nil
 }
 
-// setCopilotRepoExclude adds posthook's line to, or takes it out of, the
-// repository's info/exclude, and reports whether the file changed.
+// ignoreRuleLine reads one line of `git check-ignore -v`:
+// <source>:<line number>:<pattern>, a tab, the path.
+var ignoreRuleLine = regexp.MustCompile(`^(.*?):\d+:(.*)\t`)
+
+// copilotRepoHooksReincluded reports whether the rule that decides the hook
+// file's fate is one that brings it back in (a ! pattern), and names it. A
+// .gitignore outranks info/exclude, so a repository that shares its own hook
+// files with `!/.github/hooks/*.json` would have git offer posthook's too.
+func copilotRepoHooksReincluded(repoRoot string) (rule string, reincluded bool) {
+	// --no-index: the answer is wanted for a file that is not tracked. The
+	// output is read and the exit status is not: git reports a ! match as
+	// "not ignored" in some versions and as a match in others.
+	out, _ := gitx.Output(repoRoot, "check-ignore", "-v", "--no-index", "--", copilotRepoHooksRel)
+	m := ignoreRuleLine.FindStringSubmatch(string(out))
+	if m == nil || !strings.HasPrefix(m[2], "!") {
+		return "", false
+	}
+	return fmt.Sprintf("%s (in %s)", m[2], m[1]), true
+}
+
+// hasPosthookCopilotEntry reports whether the Copilot hook file at path
+// carries an entry of posthook's.
+func hasPosthookCopilotEntry(path string) bool {
+	doc, err := ReadJSONOrEmpty(path)
+	if err != nil {
+		return false
+	}
+	hooksObj, _ := doc["hooks"].(map[string]any)
+	for _, v := range hooksObj {
+		arr, _ := v.([]any)
+		for _, h := range arr {
+			if hm, ok := h.(map[string]any); ok && isPosthookCopilotEntry(hm) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// copilotHookInAWorktree reports whether any working tree of the repository
+// has posthook's hook file. Asked once repoRoot's own is out, that is whether
+// another one still needs the rule.
+func copilotHookInAWorktree(repoRoot string) bool {
+	for _, line := range strings.Split(gitx.Run(repoRoot, "worktree", "list", "--porcelain"), "\n") {
+		if dir, ok := strings.CutPrefix(line, "worktree "); ok && hasPosthookCopilotEntry(CopilotRepoHooksPath(dir)) {
+			return true
+		}
+	}
+	return false
+}
+
+// setCopilotRepoExclude adds posthook's rule to, or takes it out of, the
+// repository's info/exclude, and reports whether the file changed. The rule
+// is posthook's when it stands under posthook's own comment line. A rule the
+// user wrote themselves does the same job, so none is added beside it, and it
+// is never taken out.
 func setCopilotRepoExclude(repoRoot string, present bool) (bool, error) {
 	rel := gitx.Run(repoRoot, "rev-parse", "--git-path", "info/exclude")
 	if rel == "" {
@@ -288,19 +467,22 @@ func setCopilotRepoExclude(repoRoot string, present bool) (bool, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 	var kept []string
-	had := false
-	for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
-		switch strings.TrimSpace(line) {
-		case copilotExcludeLine:
-			had = true
-			continue
-		case copilotExcludeHeader:
+	ours, theirs := false, false
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		if line == copilotExcludeHeader && i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == copilotExcludeLine {
+			ours = true
+			i++ // the rule under the comment
 			continue
 		}
-		kept = append(kept, line)
+		if line == copilotExcludeLine {
+			theirs = true
+		}
+		kept = append(kept, lines[i])
 	}
-	if had == present {
+	if present && (ours || theirs) || !present && !ours {
 		return false, nil
 	}
 	if len(data) == 0 {
@@ -321,11 +503,24 @@ func setCopilotRepoExclude(repoRoot string, present bool) (bool, error) {
 
 // CopilotHookPowerShell returns the "powershell" line of posthook's entry in
 // a Copilot hook file, the command a Windows agent runs. ok is false when the
-// file has no such entry.
+// file has no such entry. Only a line posthook writes itself counts: the
+// self-test runs what this returns.
 func CopilotHookPowerShell(path string) (string, bool) {
+	line, _, ok := copilotHookBridge(path)
+	return line, ok
+}
+
+// CopilotHookBridge returns the distribution, user and binary that posthook's
+// entry in a Copilot hook file forwards to.
+func CopilotHookBridge(path string) (WSLBridge, bool) {
+	_, b, ok := copilotHookBridge(path)
+	return b, ok
+}
+
+func copilotHookBridge(path string) (string, WSLBridge, bool) {
 	doc, err := ReadJSONOrEmpty(path)
 	if err != nil {
-		return "", false
+		return "", WSLBridge{}, false
 	}
 	hooksObj, _ := doc["hooks"].(map[string]any)
 	for _, hookType := range copilotBridgeHookTypes {
@@ -335,12 +530,13 @@ func CopilotHookPowerShell(path string) (string, bool) {
 			if !ok || !isPosthookCopilotEntry(hm) {
 				continue
 			}
-			if line, _ := hm["powershell"].(string); line != "" {
-				return line, true
+			line, _ := hm["powershell"].(string)
+			if b, ok := bridgeFromPowerShell(line); ok {
+				return line, b, true
 			}
 		}
 	}
-	return "", false
+	return "", WSLBridge{}, false
 }
 
 // windowsHomeEnv names a variable that sets the Windows profile directory

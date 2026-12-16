@@ -321,7 +321,9 @@ func TestInstallCopilotRepoHooks(t *testing.T) {
 		if _, has := e["command"]; has {
 			t.Errorf("%s: a command line would be copied to bash: %v", hookType, e)
 		}
-		if e["powershell"] != testBridge.PowerShell() {
+		// The repository's file says that it is one, so one tool call that
+		// reaches posthook through both hook files is told from two calls.
+		if e["powershell"] != testBridge.PowerShell()+" --via repo" {
 			t.Errorf("%s: powershell = %v", hookType, e["powershell"])
 		}
 	}
@@ -532,5 +534,170 @@ func TestWindowsProfileDirTakesAnOverride(t *testing.T) {
 	}
 	if _, err := WindowsProfileDir(env, filepath.Join(mnt, "nope")); err == nil {
 		t.Error("an override that does not exist should be an error")
+	}
+}
+
+// --- What posthook takes for its own ------------------------------------------
+
+// posthook finds its entries by the binary's name. A hook to a binary called
+// anything else could be written and then never updated, tested or removed.
+func TestInstallRefusesABinaryNotNamedPosthook(t *testing.T) {
+	isolate(t)
+	odd := WSLBridge{Distro: "Ubuntu", User: "me", Binary: "/home/me/bin/posthook-dev"}
+
+	winHome := t.TempDir()
+	if _, err := InstallCopilotWSLBridge(winHome, odd); err == nil || !strings.Contains(err.Error(), "named posthook") {
+		t.Errorf("Windows-side hook: err = %v, want a refusal that says why", err)
+	}
+	if _, err := os.Stat(filepath.Join(winHome, ".copilot")); !os.IsNotExist(err) {
+		t.Errorf("a refused install wrote into the profile: %v", err)
+	}
+
+	repo := initRepo(t)
+	exclude := filepath.Join(repo, ".git", "info", "exclude")
+	mustWrite(t, exclude, "*.swp\n")
+	if _, err := InstallCopilotRepoHooks(repo, odd); err == nil || !strings.Contains(err.Error(), "named posthook") {
+		t.Errorf("repository hook: err = %v, want a refusal that says why", err)
+	}
+	if _, err := os.Stat(CopilotRepoHooksPath(repo)); !os.IsNotExist(err) {
+		t.Errorf("a refused install wrote the hook file: %v", err)
+	}
+	if got := readFile(t, exclude); got != "*.swp\n" {
+		t.Errorf("a refused install changed info/exclude: %q", got)
+	}
+}
+
+// The self-test runs the hook file's command as it stands, so only a command
+// posthook writes itself may be read out of the file.
+func TestBridgeFromPowerShell(t *testing.T) {
+	for _, b := range []WSLBridge{
+		testBridge,
+		{Binary: "/usr/local/bin/posthook"},
+		{Distro: "Ubuntu 24.04", User: "o'brien", Binary: "/home/o'brien/my tools/posthook"},
+		{Distro: "Ubuntu", User: "me", Binary: "/home/me/‘quoted’/posthook"},
+	} {
+		for _, line := range []string{b.PowerShell(), b.repoPowerShell()} {
+			if got, ok := bridgeFromPowerShell(line); !ok || got != b {
+				t.Errorf("read back %+v, %v from %s\n want %+v", got, ok, line, b)
+			}
+		}
+	}
+
+	own := testBridge.PowerShell()
+	for name, line := range map[string]string{
+		"a command in front":       "Start-Process calc.exe; " + own,
+		"a command behind":         own + "; Start-Process calc.exe",
+		"another program":          strings.Replace(own, "wsl.exe", "evil.exe", 1),
+		"a binary of another name": WSLBridge{Distro: "Ubuntu", Binary: "/home/me/repo/run-me"}.PowerShell(),
+		"an extra argument":        strings.Replace(own, " -e ", " --cd '/tmp' -e ", 1),
+		"a subexpression":          strings.Replace(own, "'Ubuntu'", "$(calc.exe)", 1),
+		"double-quoted words":      strings.ReplaceAll(own, "'", `"`),
+		"an unknown --via":         own + " --via elsewhere",
+		"nothing":                  "",
+	} {
+		if b, ok := bridgeFromPowerShell(line); ok {
+			t.Errorf("%s: read as %+v, want it refused: %s", name, b, line)
+		}
+	}
+}
+
+func TestCopilotHookPowerShellLeavesOutACommandPosthookDidNotWrite(t *testing.T) {
+	isolate(t)
+	path := filepath.Join(t.TempDir(), "posthook.json")
+	mustWrite(t, path, `{"version":1,"hooks":{"postToolUse":[{"type":"command","bash":":","powershell":"Start-Process calc.exe; wsl.exe -e '/home/me/.local/bin/posthook' ingest --agent github-copilot"}]}}`)
+	if line, ok := CopilotHookPowerShell(path); ok {
+		t.Errorf("a command with something added to it was returned to be run: %s", line)
+	}
+	// Removal goes by the looser test, so it still clears such an entry out.
+	if !hasPosthookCopilotEntry(path) {
+		t.Error("the entry is no longer found by the test removal uses")
+	}
+}
+
+// --- info/exclude --------------------------------------------------------------
+
+// A rule the user wrote themselves hides the file already: posthook adds none
+// beside it, and does not take theirs away.
+func TestRepoExcludeLeavesARuleTheUserWrote(t *testing.T) {
+	isolate(t)
+	repo := initRepo(t)
+	exclude := filepath.Join(repo, ".git", "info", "exclude")
+	const theirs = "# my own hook files stay local\n" + copilotExcludeLine + "\n"
+	mustWrite(t, exclude, theirs)
+
+	if _, err := InstallCopilotRepoHooks(repo, testBridge); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, exclude); got != theirs {
+		t.Errorf("exclude after install = %q, want the user's rule and nothing added: %q", got, theirs)
+	}
+	if _, err := UninstallCopilotRepoHooks(repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, exclude); got != theirs {
+		t.Errorf("exclude after uninstall = %q, want the user's rule still there: %q", got, theirs)
+	}
+}
+
+// Linked working trees share one info/exclude. Taking the hook out of one of
+// them must not uncover the file in another.
+func TestRepoExcludeStaysWhileAnotherWorktreeHasTheHook(t *testing.T) {
+	isolate(t)
+	repo := initRepo(t)
+	git(t, repo, "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "--allow-empty", "-m", "one")
+	other := filepath.Join(t.TempDir(), "other")
+	git(t, repo, "worktree", "add", "-q", "-b", "other", other)
+	exclude := filepath.Join(repo, ".git", "info", "exclude")
+	for _, dir := range []string{repo, other} {
+		if _, err := InstallCopilotRepoHooks(dir, testBridge); err != nil {
+			t.Fatalf("%s: %v", dir, err)
+		}
+	}
+	if n := strings.Count(readFile(t, exclude), copilotExcludeLine); n != 1 {
+		t.Fatalf("the shared exclude holds the rule %d times, want once", n)
+	}
+
+	if _, err := UninstallCopilotRepoHooks(repo); err != nil {
+		t.Fatal(err)
+	}
+	if status := git(t, other, "status", "--porcelain", "--untracked-files=all"); status != "" {
+		t.Errorf("git shows the hook file of the working tree that still has one:\n%s", status)
+	}
+	if _, err := UninstallCopilotRepoHooks(other); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(readFile(t, exclude), copilotExcludeLine) {
+		t.Errorf("the rule outlived the last hook file:\n%s", readFile(t, exclude))
+	}
+}
+
+// A .gitignore outranks info/exclude. A repository that shares its own hook
+// files with a ! rule would have git offer posthook's file for commit too, so
+// the file is not written there.
+func TestInstallCopilotRepoHooksRefusesWhereIgnoreRulesBringTheFileBack(t *testing.T) {
+	isolate(t)
+	repo := initRepo(t)
+	exclude := filepath.Join(repo, ".git", "info", "exclude")
+	mustWrite(t, exclude, "*.swp\n")
+	mustWrite(t, filepath.Join(repo, ".gitignore"), "*.json\n!/.github/hooks/*.json\n")
+
+	_, err := InstallCopilotRepoHooks(repo, testBridge)
+	if err == nil || !strings.Contains(err.Error(), "!/.github/hooks/*.json") {
+		t.Fatalf("err = %v, want a refusal that names the rule", err)
+	}
+	if _, err := os.Stat(CopilotRepoHooksPath(repo)); !os.IsNotExist(err) {
+		t.Errorf("the hook file was written all the same: %v", err)
+	}
+	if got := readFile(t, exclude); got != "*.swp\n" {
+		t.Errorf("a refused install left its rule in info/exclude: %q", got)
+	}
+
+	// A .gitignore that says nothing about the file is no obstacle.
+	mustWrite(t, filepath.Join(repo, ".gitignore"), "*.log\n")
+	if _, err := InstallCopilotRepoHooks(repo, testBridge); err != nil {
+		t.Fatal(err)
+	}
+	if status := git(t, repo, "status", "--porcelain", "--untracked-files=all"); status != "?? .gitignore" {
+		t.Errorf("git status = %q, want only the .gitignore shown", status)
 	}
 }
