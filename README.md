@@ -104,6 +104,8 @@ The hook can go in two places, because editors do not all read the same one:
 
 Both can be installed at once: an editor that reads both runs both for every tool call, and the second delivery of an event is dropped. Restart the editor afterwards, since hooks are read when it starts.
 
+In VS Code, pick "Local" in the selector under the chat box before you prompt. With the default, "Copilot", a folder opened through `\\wsl.localhost` does not load at all: the session stops with `workingDirectoryFailed` before any hook runs, so nothing is recorded. Seen with VS Code 1.151 and Copilot Chat 0.79.
+
 `posthook wsl-hooks --test` (with `--repo <path>` for a repository's file) runs the installed hook from Windows PowerShell, the way an agent on Windows does, with a marked event, and checks that it reaches posthook in the distribution byte for byte. It cannot show that the editor fires the hook: for that, make one edit with Copilot and look at `posthook status`. `posthook wsl-hooks --remove` takes the hook out again.
 
 Two events are registered, `postToolUse` (the edits) and `userPromptSubmitted` (the typed prompt). Agent hooks in JetBrains IDEs are a GitHub public preview: they need a current Copilot plugin, and on Copilot Business or Enterprise an administrator has to allow "Editor preview features". JetBrains sends no end-of-turn event, so the model and token counts a transcript would supply are not filled in for those sessions.
