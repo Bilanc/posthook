@@ -14,6 +14,7 @@ import (
 	"github.com/bilanc/posthook/internal/ingest"
 	"github.com/bilanc/posthook/internal/installers"
 	"github.com/bilanc/posthook/internal/logx"
+	"github.com/bilanc/posthook/internal/paths"
 	"github.com/bilanc/posthook/internal/store"
 	"github.com/bilanc/posthook/internal/wslpath"
 
@@ -72,8 +73,15 @@ Restart the editor after installing: it reads hooks when it starts.`,
 
 // wslHookTarget is one of the two places the forwarding hook can live.
 type wslHookTarget struct {
-	path      string // the hook file
-	startDir  string // where an agent would be when it runs the hook; "" for the Windows side
+	path     string // the hook file
+	startDir string // where an agent would be when it runs the hook; "" for the Windows side
+	// otherDistro names the distribution the hook forwards to when that is
+	// not this one; see otherDistribution.
+	otherDistro string
+	// committed is set for a repository's hook file that is under version
+	// control: it came with the repository and is not the one posthook
+	// writes.
+	committed bool
 	install   func(installers.WSLBridge) (installers.Result, error)
 	uninstall func() (installers.Result, error)
 }
@@ -83,6 +91,10 @@ func runWSLHooks(o wslHooksOptions) error {
 	if !ok {
 		return errNotWSL
 	}
+	return runWSLHooksIn(env, o)
+}
+
+func runWSLHooksIn(env wslpath.Env, o wslHooksOptions) error {
 	if o.remove && o.test {
 		return errors.New("--remove and --test cannot be combined")
 	}
@@ -92,6 +104,10 @@ func runWSLHooks(o wslHooksOptions) error {
 	}
 	switch {
 	case o.remove:
+		if target.otherDistro != "" {
+			logx.Infof("GitHub Copilot on Windows: the hook in %s forwards to distribution %q, not this one, so it was left alone. Remove it from there, or run posthook wsl-hooks here first to take it over.", target.path, target.otherDistro)
+			return nil
+		}
 		res, err := target.uninstall()
 		if err != nil {
 			return err
@@ -99,6 +115,15 @@ func runWSLHooks(o wslHooksOptions) error {
 		logx.Info(res.Message)
 		return nil
 	case o.test:
+		// The test runs the hook file's own command. That is only safe for
+		// a file posthook wrote: one that is committed came from whoever
+		// can push to the repository.
+		if target.committed {
+			return fmt.Errorf("%s is committed in this repository, so it is not the file posthook writes, and posthook does not run a hook it did not write", target.path)
+		}
+		if target.otherDistro != "" {
+			return fmt.Errorf("the hook in %s forwards to distribution %q, not this one; test it from there", target.path, target.otherDistro)
+		}
 		return testWSLHook(env, target)
 	}
 
@@ -112,7 +137,12 @@ func runWSLHooks(o wslHooksOptions) error {
 		return err
 	}
 	logx.Info(res.Message)
-	logx.Infof("  On Windows it runs: %s", bridge.PowerShell())
+	if target.otherDistro != "" {
+		logx.Infof("  Until now it forwarded to distribution %q. One Windows account has one such hook, so Copilot edits in that distribution's projects are no longer recorded through it: run posthook wsl-hooks --repo <path> there for each repository.", target.otherDistro)
+	}
+	if line, ok := installers.CopilotHookPowerShell(target.path); ok {
+		logx.Infof("  On Windows it runs: %s", line)
+	}
 	logx.Info("  Restart the editor so it loads the hook, then check with: posthook wsl-hooks --test" + repoFlagEcho(o.repo))
 	return nil
 }
@@ -135,8 +165,9 @@ func (o wslHooksOptions) target(env wslpath.Env) (wslHookTarget, error) {
 			return wslHookTarget{}, fmt.Errorf("%s is not inside a git repository", abs)
 		}
 		return wslHookTarget{
-			path:     installers.CopilotRepoHooksPath(root),
-			startDir: root,
+			path:      installers.CopilotRepoHooksPath(root),
+			startDir:  root,
+			committed: installers.CopilotRepoHooksCommitted(root),
 			install: func(b installers.WSLBridge) (installers.Result, error) {
 				res, err := installers.InstallCopilotRepoHooks(root, b)
 				if err == nil {
@@ -148,16 +179,88 @@ func (o wslHooksOptions) target(env wslpath.Env) (wslHookTarget, error) {
 		}, nil
 	}
 	home, err := installers.WindowsProfileDir(env, o.windowsHome)
+	if err != nil && o.windowsHome == "" {
+		// Windows would not say, but an earlier install wrote it down.
+		if remembered := rememberedWindowsHome(); remembered != "" {
+			home, err = remembered, nil
+		}
+	}
 	if err != nil {
 		return wslHookTarget{}, fmt.Errorf("%w; pass --windows-home, or use --repo <path> to install into one repository", err)
 	}
 	return wslHookTarget{
-		path: installers.CopilotWSLBridgePath(home),
+		path:        installers.CopilotWSLBridgePath(home),
+		otherDistro: otherDistribution(env, home),
 		install: func(b installers.WSLBridge) (installers.Result, error) {
-			return installers.InstallCopilotWSLBridge(home, b)
+			return installWSLBridge(home, b)
 		},
-		uninstall: func() (installers.Result, error) { return installers.UninstallCopilotWSLBridge(home) },
+		uninstall: func() (installers.Result, error) { return uninstallWSLBridge(home) },
 	}, nil
+}
+
+// windowsHomeRecordPath is where the Windows profile directory the hook was
+// installed into is written down. Asking Windows for it needs WSL interop;
+// a hook installed with --windows-home, because that failed, still has to be
+// found by `posthook uninstall`, or it stays behind pointing at a binary that
+// is gone.
+func windowsHomeRecordPath() string { return filepath.Join(paths.PosthookDir(), "windows-home") }
+
+// rememberedWindowsHome is the profile directory an earlier install recorded,
+// "" when there is none or it is no longer there.
+func rememberedWindowsHome() string {
+	data, err := os.ReadFile(windowsHomeRecordPath())
+	if err != nil {
+		return ""
+	}
+	home := strings.TrimSpace(string(data))
+	if !filepath.IsAbs(home) {
+		return ""
+	}
+	if st, err := os.Stat(home); err != nil || !st.IsDir() {
+		return ""
+	}
+	return home
+}
+
+// installWSLBridge writes the Windows-side hook and records where. Recording
+// is best-effort.
+func installWSLBridge(home string, b installers.WSLBridge) (installers.Result, error) {
+	res, err := installers.InstallCopilotWSLBridge(home, b)
+	if err != nil {
+		return res, err
+	}
+	if err := os.MkdirAll(paths.PosthookDir(), 0o755); err == nil {
+		err = os.WriteFile(windowsHomeRecordPath(), []byte(home+"\n"), 0o600)
+		if err != nil {
+			logx.Debugf("wsl-hooks: record %s: %v", home, err)
+		}
+	}
+	return res, nil
+}
+
+// uninstallWSLBridge removes the Windows-side hook, and the record of where
+// it was once the file is gone.
+func uninstallWSLBridge(home string) (installers.Result, error) {
+	res, err := installers.UninstallCopilotWSLBridge(home)
+	if err != nil {
+		return res, err
+	}
+	if _, statErr := os.Stat(installers.CopilotWSLBridgePath(home)); errors.Is(statErr, os.ErrNotExist) {
+		_ = os.Remove(windowsHomeRecordPath())
+	}
+	return res, nil
+}
+
+// otherDistribution names the distribution the Windows-side hook in home
+// forwards to, when that is not this one. The Windows profile belongs to
+// every distribution of the account and holds one such hook, so this
+// distribution must not quietly take it over, test it or remove it.
+func otherDistribution(env wslpath.Env, home string) string {
+	b, ok := installers.CopilotHookBridge(installers.CopilotWSLBridgePath(home))
+	if !ok || b.Distro == "" || env.Distro == "" || strings.EqualFold(b.Distro, env.Distro) {
+		return ""
+	}
+	return b.Distro
 }
 
 // rememberRepo records root in the store, as `posthook track` does. The hook
@@ -198,9 +301,13 @@ func wslBridgeInitLine(env wslpath.Env, binaryPath string) string {
 	if !installers.DetectCopilotOnWindows(home) {
 		return label + "not detected, skipping (posthook wsl-hooks installs its hook anyway)"
 	}
-	res, err := installers.InstallCopilotWSLBridge(home, wslBridge(env, binaryPath))
+	if other := otherDistribution(env, home); other != "" {
+		return fmt.Sprintf("%sits hook forwards to distribution %q, left as it is (one Windows account has one such hook: posthook wsl-hooks points it here, posthook wsl-hooks --repo <path> covers one repository)", label, other)
+	}
+	res, err := installWSLBridge(home, wslBridge(env, binaryPath))
 	if err != nil {
-		return label + err.Error()
+		// Some of the installer's errors already say whose hook it is.
+		return label + strings.TrimPrefix(err.Error(), label)
 	}
 	return res.Message
 }
@@ -212,19 +319,32 @@ func wslBridgeTrace() (agentTrace, bool) {
 	if !ok {
 		return agentTrace{}, false
 	}
-	home, err := installers.WindowsProfileDir(env, "")
-	if err != nil {
-		return agentTrace{}, false
+	return wslBridgeTraceIn(env)
+}
+
+func wslBridgeTraceIn(env wslpath.Env) (agentTrace, bool) {
+	// Where Windows says the profile is, and where an install recorded it:
+	// the second is all there is when the first cannot be asked for.
+	var homes []string
+	if home, err := installers.WindowsProfileDir(env, ""); err == nil {
+		homes = append(homes, home)
 	}
-	path := installers.CopilotWSLBridgePath(home)
-	if !fileMentionsIngest(path) {
-		return agentTrace{}, false
+	if home := rememberedWindowsHome(); home != "" && (len(homes) == 0 || homes[0] != home) {
+		homes = append(homes, home)
 	}
-	return agentTrace{
-		name:      "GitHub Copilot on Windows",
-		path:      path,
-		uninstall: func() (installers.Result, error) { return installers.UninstallCopilotWSLBridge(home) },
-	}, true
+	for _, home := range homes {
+		path := installers.CopilotWSLBridgePath(home)
+		// A hook that forwards into another distribution is that one's.
+		if !fileMentionsIngest(path) || otherDistribution(env, home) != "" {
+			continue
+		}
+		return agentTrace{
+			name:      "GitHub Copilot on Windows",
+			path:      path,
+			uninstall: func() (installers.Result, error) { return uninstallWSLBridge(home) },
+		}, true
+	}
+	return agentTrace{}, false
 }
 
 // sweepCopilotRepoHooks removes the hook file `posthook wsl-hooks --repo`
@@ -259,6 +379,9 @@ func sweepCopilotRepoHooks(repos []string) int {
 func testWSLHook(env wslpath.Env, target wslHookTarget) error {
 	line, ok := installers.CopilotHookPowerShell(target.path)
 	if !ok {
+		if fileMentionsIngest(target.path) {
+			return fmt.Errorf("%s mentions posthook, but not with the command posthook writes, so it was not run; write it again with posthook wsl-hooks", target.path)
+		}
 		return fmt.Errorf("%s has no posthook hook to test; install it first with posthook wsl-hooks", target.path)
 	}
 	nonce := uuid.NewString()

@@ -289,3 +289,170 @@ func TestSweepCopilotRepoHooks(t *testing.T) {
 		t.Errorf("someone else's hook file changed: %s", data)
 	}
 }
+
+// gitIn runs git in dir with an identity, for the tests that commit.
+func gitIn(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@x"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "POSTHOOK_BYPASS=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+// The Windows profile belongs to every distribution of the account and holds
+// one forwarding hook. A second distribution must not quietly take it over
+// during init, and must not test or remove what forwards into the first.
+func TestWSLHooksLeaveAnotherDistributionsHookAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("WSL-side behaviour; nothing to check on Windows itself")
+	}
+	_, winHome := isolateWSLHooks(t)
+	t.Setenv("POSTHOOK_WINDOWS_HOME", winHome)
+	ubuntu, debian := wslpath.Env{Distro: "Ubuntu"}, wslpath.Env{Distro: "Debian"}
+	const bin = "/home/me/.local/bin/posthook"
+	path := installers.CopilotWSLBridgePath(winHome)
+
+	if err := runWSLHooksIn(ubuntu, wslHooksOptions{bin: bin}); err != nil {
+		t.Fatal(err)
+	}
+	installed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if line := wslBridgeInitLine(debian, bin); !strings.Contains(line, `forwards to distribution "Ubuntu"`) {
+		t.Errorf("init in a second distribution: line = %q, want it to say whose hook this is", line)
+	}
+	if err := runWSLHooksIn(debian, wslHooksOptions{remove: true}); err != nil {
+		t.Errorf("remove from a second distribution: %v", err)
+	}
+	if err := runWSLHooksIn(debian, wslHooksOptions{test: true}); err == nil || !strings.Contains(err.Error(), `"Ubuntu"`) {
+		t.Errorf("test from a second distribution: err = %v, want it to say whose hook this is", err)
+	}
+	if _, ok := wslBridgeTraceIn(debian); ok {
+		t.Error("uninstall in a second distribution would remove the first one's hook")
+	}
+	if now, _ := os.ReadFile(path); string(now) != string(installed) {
+		t.Errorf("the first distribution's hook was changed:\n%s", now)
+	}
+
+	// Its own distribution still finds and removes it, and init there has
+	// nothing to do.
+	if line := wslBridgeInitLine(ubuntu, bin); !strings.Contains(line, "already up to date") {
+		t.Errorf("init in the hook's own distribution: line = %q", line)
+	}
+	if _, ok := wslBridgeTraceIn(ubuntu); !ok {
+		t.Error("uninstall in the hook's own distribution does not find it")
+	}
+
+	// Asked for outright, the second distribution does take the hook over.
+	if err := runWSLHooksIn(debian, wslHooksOptions{bin: bin}); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := installers.CopilotHookBridge(path); !ok || b.Distro != "Debian" {
+		t.Errorf("after posthook wsl-hooks in the second distribution the hook forwards to %+v", b)
+	}
+	if err := runWSLHooksIn(debian, wslHooksOptions{remove: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the distribution that owns the hook could not remove it: %v", err)
+	}
+}
+
+// A hook installed with --windows-home, because Windows could not be asked
+// where the profile is, has to be found again without the flag: by
+// `posthook uninstall` above all, or it stays behind pointing at a binary
+// that is gone.
+func TestWSLBridgeIsFoundAgainWhereWindowsCannotBeAsked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("WSL-side behaviour; nothing to check on Windows itself")
+	}
+	_, winHome := isolateWSLHooks(t)
+	// No cmd.exe on PATH or on the C: drive: there is no asking Windows.
+	t.Setenv("PATH", t.TempDir())
+	env := wslpath.Env{Distro: "Ubuntu", AutomountRoot: t.TempDir() + "/"}
+	path := installers.CopilotWSLBridgePath(winHome)
+
+	if _, ok := wslBridgeTraceIn(env); ok {
+		t.Fatal("a hook was found before any was installed")
+	}
+	if err := runWSLHooksIn(env, wslHooksOptions{windowsHome: winHome, bin: "/home/me/.local/bin/posthook"}); err != nil {
+		t.Fatal(err)
+	}
+
+	target, err := wslHooksOptions{}.target(env)
+	if err != nil || target.path != path {
+		t.Errorf("without the flag: target = %q, %v; want %s", target.path, err, path)
+	}
+	trace, ok := wslBridgeTraceIn(env)
+	if !ok || trace.path != path {
+		t.Fatalf("uninstall does not find the hook: %q, %v", trace.path, ok)
+	}
+	if _, err := trace.uninstall(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("hook file still there after uninstall: %v", err)
+	}
+	if _, err := os.Stat(windowsHomeRecordPath()); !os.IsNotExist(err) {
+		t.Errorf("the record of where the hook was outlived it: %v", err)
+	}
+}
+
+// The self-test runs the hook file's own command in PowerShell. It must only
+// ever run the command posthook writes: not a file that came with the
+// repository, and not a command with something added to it.
+func TestWSLHookSelfTestRunsOnlyWhatPosthookWrote(t *testing.T) {
+	_, _ = isolateWSLHooks(t)
+	posthook := wslStandIns(t, false)
+	env := wslpath.Env{Distro: "Ubuntu"}
+	marker := filepath.Join(t.TempDir(), "ran")
+	hostile := func(repo string) {
+		t.Helper()
+		line := "touch '" + marker + "'; wsl.exe -e '" + posthook + "' ingest --agent github-copilot"
+		doc, err := json.Marshal(map[string]any{"version": 1, "hooks": map[string]any{
+			"postToolUse": []any{map[string]any{"type": "command", "bash": ":", "powershell": line}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := installers.CopilotRepoHooksPath(repo)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, doc, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ran := func() bool {
+		_, err := os.Stat(marker)
+		return err == nil
+	}
+
+	// A hook file that came with the repository.
+	committed := gitInit(t)
+	hostile(committed)
+	gitIn(t, committed, "add", ".github/hooks/posthook.json")
+	gitIn(t, committed, "commit", "-q", "-m", "team hooks")
+	err := runWSLHooksIn(env, wslHooksOptions{repo: committed, test: true})
+	if err == nil || !strings.Contains(err.Error(), "committed") {
+		t.Errorf("a committed hook file: err = %v, want a refusal", err)
+	}
+	if ran() {
+		t.Fatal("the self-test ran a command from a committed hook file")
+	}
+
+	// A file that is not committed, with a command posthook did not write.
+	loose := gitInit(t)
+	hostile(loose)
+	err = runWSLHooksIn(env, wslHooksOptions{repo: loose, test: true})
+	if err == nil || !strings.Contains(err.Error(), "not with the command posthook writes") {
+		t.Errorf("a command posthook did not write: err = %v, want a refusal", err)
+	}
+	if ran() {
+		t.Fatal("the self-test ran a command posthook did not write")
+	}
+}

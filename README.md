@@ -100,17 +100,19 @@ The event names files the Windows way (`\\wsl.localhost\Ubuntu\home\me\app\a.php
 The hook can go in two places, because editors do not all read the same one:
 
 - `posthook wsl-hooks` writes `%USERPROFILE%\.copilot\hooks\posthook-wsl.json`, the Windows user's hook directory. `posthook init` does this by itself when it finds Copilot on the Windows side.
-- `posthook wsl-hooks --repo <path>` writes `<repo>/.github/hooks/posthook.json`, the place GitHub documents for JetBrains IDEs. The file names this machine's distribution, user and binary, so it is added to the repository's `.git/info/exclude` and never offered for commit. A repository that already commits a file of that name is left alone.
+- `posthook wsl-hooks --repo <path>` writes `<repo>/.github/hooks/posthook.json`, the place GitHub documents for JetBrains IDEs. The file names this machine's distribution, user and binary, so it is added to the repository's `.git/info/exclude` and never offered for commit. A repository that already commits a file of that name is left alone, and so is one whose own ignore rules bring the file back in (a `!` rule in a `.gitignore`), since git would then offer it for commit all the same.
 
 Both can be installed at once: an editor that reads both runs both for every tool call, and the second delivery of an event is dropped. Restart the editor afterwards, since hooks are read when it starts.
 
+The Windows user's hook directory belongs to every distribution of that Windows account, and holds one posthook hook, which forwards into one distribution. `posthook init` in a second distribution leaves such a hook alone and says so; `posthook wsl-hooks` there points it at the second one instead. To record from projects in two distributions, give the repositories of one of them `posthook wsl-hooks --repo`.
+
 In VS Code, pick "Local" in the selector under the chat box before you prompt. With the default, "Copilot", a folder opened through `\\wsl.localhost` does not load at all: the session stops with `workingDirectoryFailed` before any hook runs, so nothing is recorded. Seen with VS Code 1.151 and Copilot Chat 0.79.
 
-`posthook wsl-hooks --test` (with `--repo <path>` for a repository's file) runs the installed hook from Windows PowerShell, the way an agent on Windows does, with a marked event, and checks that it reaches posthook in the distribution byte for byte. It cannot show that the editor fires the hook: for that, make one edit with Copilot and look at `posthook status`. `posthook wsl-hooks --remove` takes the hook out again.
+`posthook wsl-hooks --test` (with `--repo <path>` for a repository's file) runs the installed hook from Windows PowerShell, the way an agent on Windows does, with a marked event, and checks that it reaches posthook in the distribution byte for byte. It runs only the command posthook writes: a hook file that is committed in the repository, or whose command has been changed, is not run. It cannot show that the editor fires the hook: for that, make one edit with Copilot and look at `posthook status`. `posthook wsl-hooks --remove` takes the hook out again.
 
 Two events are registered, `postToolUse` (the edits) and `userPromptSubmitted` (the typed prompt). Agent hooks in JetBrains IDEs are a GitHub public preview: they need a current Copilot plugin, and on Copilot Business or Enterprise an administrator has to allow "Editor preview features". JetBrains sends no end-of-turn event, so the model and token counts a transcript would supply are not filled in for those sessions.
 
-To see exactly what an agent sends, `touch ~/.posthook/capture-hooks`: every hook delivery is then also appended, untouched, to `~/.posthook/hook-capture.jsonl` until you delete the first file. The capture holds whatever the agent sent, your code included, and never leaves the machine.
+To see exactly what an agent sends, `touch ~/.posthook/capture-hooks`: every hook delivery is then also appended, untouched, to `~/.posthook/hook-capture.jsonl` until you delete the first file. A delivery that came through a repository's hook file is marked `"via":"repo"`, which shows which of the two files an editor reads. The capture holds whatever the agent sent, your code included, and never leaves the machine.
 
 ### How attribution works
 
@@ -220,6 +222,7 @@ Posthook records the path to the real git binary in `~/.posthook/git-path` at in
 | `~/.copilot/hooks/posthook.json` | Posthook's own Copilot hook file (Copilot loads every `*.json` in that directory, so nothing of yours is edited). |
 | `%USERPROFILE%\.copilot\hooks\posthook-wsl.json` | WSL only: the Windows-side Copilot hook that forwards into the distribution (`posthook wsl-hooks`). |
 | `<repo>/.github/hooks/posthook.json` | WSL only, and only where you ran `posthook wsl-hooks --repo`: the same forwarding hook for editors that read hooks from the repository. Kept out of git through `.git/info/exclude`. |
+| `~/.posthook/windows-home` | WSL only: the Windows profile directory the forwarding hook was installed into, so `posthook uninstall` finds the hook again where Windows cannot be asked. Removed with the hook. |
 | `~/.posthook/capture-hooks` / `hook-capture.jsonl` | The switch file you create to record raw hook deliveries, and the recording. Neither exists unless you create the first. |
 | `~/.pi/agent/extensions/posthook.ts` | Posthook's own Pi extension (Pi loads every `*.ts` in that directory; `PI_CODING_AGENT_DIR` moves it). A `posthook.ts` posthook did not write is never replaced or deleted. |
 | `~/.gitconfig` (`init.templateDir`) | Points git at the template dir above. |
