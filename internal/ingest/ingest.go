@@ -32,6 +32,7 @@ import (
 	"github.com/bilanc/posthook/internal/spool"
 	"github.com/bilanc/posthook/internal/store"
 	"github.com/bilanc/posthook/internal/transcript"
+	"github.com/bilanc/posthook/internal/wslpath"
 	"github.com/google/uuid"
 )
 
@@ -1065,6 +1066,13 @@ func applyPatchFilesForPayload(payload map[string]any) []lineranges.ApplyPatchFi
 
 func resolveEventFilePath(filePath, cwd string, workspaceRoots []string) string {
 	if filepath.IsAbs(filePath) {
+		return filePath
+	}
+	// An absolute Windows path that reached a Linux build could not be
+	// translated (ingest/wsl.go): it names a file in another distribution or
+	// on a network share. It is not relative to anything here, so it is kept
+	// as the agent wrote it rather than joined onto the working directory.
+	if wslpath.IsWindowsPath(filePath) {
 		return filePath
 	}
 	var bases []string

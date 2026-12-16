@@ -315,12 +315,18 @@ func TestCopilotFromWindowsIntoAnotherDistribution(t *testing.T) {
 		},
 	})
 	db := openDB(t)
+	var filePath string
 	var repoID sql.NullString
-	if err := db.QueryRow(`SELECT repo_id FROM events WHERE session_id = ? AND event_type = 'PostToolUse'`, "jb-other").Scan(&repoID); err != nil {
+	if err := db.QueryRow(`SELECT file_path, repo_id FROM events WHERE session_id = ? AND event_type = 'PostToolUse'`, "jb-other").Scan(&filePath, &repoID); err != nil {
 		t.Fatalf("event row: %v", err)
 	}
 	if repoID.Valid {
 		t.Errorf("an event for another distribution's files was tied to repository %s", repoID.String)
+	}
+	// A path that cannot be translated is absolute somewhere else. It is
+	// stored as the agent wrote it, not joined onto the working directory.
+	if want := asWindowsSees("Ubuntu", target); filePath != want {
+		t.Errorf("file = %q, want the path as the agent reported it, %q", filePath, want)
 	}
 }
 
