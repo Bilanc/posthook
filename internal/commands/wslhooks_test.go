@@ -183,6 +183,11 @@ func TestWSLHookSelfTestCatchesAHookThatGoesNowhere(t *testing.T) {
 }
 
 func TestWSLBridgeInitLine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// The profile directory is checked as a path inside the distribution,
+		// which a temporary directory on Windows itself can never be.
+		t.Skip("WSL-side behaviour; nothing to check on Windows itself")
+	}
 	_, winHome := isolateWSLHooks(t)
 	env := wslpath.Env{Distro: "Ubuntu"}
 	t.Setenv("POSTHOOK_WINDOWS_HOME", winHome)
