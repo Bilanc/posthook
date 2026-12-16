@@ -224,12 +224,20 @@ func UninstallCopilotRepoHooks(repoRoot string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	fileGone := false
 	if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+		fileGone = true
 		// os.Remove only removes an empty directory, which is the point.
 		_ = os.Remove(filepath.Dir(path))
 		_ = os.Remove(filepath.Dir(filepath.Dir(path)))
-		if unexcluded, err := setCopilotRepoExclude(repoRoot, false); err == nil && unexcluded {
-			res.Changed = true
+	}
+	// The exclude line goes whether or not the file does. A file that was
+	// there before posthook merged into it is the user's alone again once
+	// posthook's entries are out, and git has to show it to them as it did.
+	if unexcluded, err := setCopilotRepoExclude(repoRoot, false); err == nil && unexcluded {
+		res.Changed = true
+		if !fileGone {
+			res.Message += "; the file is no longer kept out of git"
 		}
 	}
 	return res, nil

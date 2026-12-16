@@ -305,6 +305,58 @@ func TestUninstallCopilotRepoHooksKeepsOtherHookFiles(t *testing.T) {
 	}
 }
 
+// A hook file that was in the repository before posthook, not committed, is
+// the user's: posthook merges into it and hides it for as long as its own
+// entries are there. Once they are out, git has to show the file again.
+func TestUninstallCopilotRepoHooksStopsHidingAFileThatWasThere(t *testing.T) {
+	isolate(t)
+	repo := initRepo(t)
+	path := CopilotRepoHooksPath(repo)
+	mustWrite(t, path, `{"version":1,"hooks":{"postToolUse":[{"type":"command","bash":"./lint.sh"}]}}`)
+	status := func() string {
+		return git(t, repo, "status", "--porcelain", "--untracked-files=all")
+	}
+	const shown = "?? .github/hooks/posthook.json"
+	if got := status(); got != shown {
+		t.Fatalf("git status before install = %q, want %q", got, shown)
+	}
+
+	if _, err := InstallCopilotRepoHooks(repo, testBridge); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(); got != "" {
+		t.Errorf("git status shows the file while it names this machine:\n%s", got)
+	}
+
+	res, err := UninstallCopilotRepoHooks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Changed {
+		t.Error("uninstall should report a change")
+	}
+	entries := copilotEntries(t, readJSON(t, path), "postToolUse")
+	if len(entries) != 1 || entries[0]["bash"] != "./lint.sh" {
+		t.Errorf("the user's hook should be all that is left: %v", entries)
+	}
+	if got := status(); got != shown {
+		t.Errorf("git status after uninstall = %q, want the user's file shown again: %q", got, shown)
+	}
+
+	// A line left behind by a removal that kept it: the file carries no
+	// posthook entry any more, and removing again still clears it.
+	if _, err := setCopilotRepoExclude(repo, true); err != nil {
+		t.Fatal(err)
+	}
+	res, err = UninstallCopilotRepoHooks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Changed || status() != shown {
+		t.Errorf("a left-over exclude line was not cleared: changed = %v, git status = %q", res.Changed, status())
+	}
+}
+
 // A repository that commits a .github/hooks/posthook.json shares it with the
 // whole team. posthook neither writes this machine's details into it nor
 // removes it.
