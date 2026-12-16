@@ -341,3 +341,122 @@ func TestBlameOfFilesWithNamesGitQuotes(t *testing.T) {
 	wantAILines(t, "blame of the renamed file", aiLines(t, repo, to), "rename-s7", 15, 16, 17, 18, 19)
 	wantAILines(t, "blame of the new file", aiLines(t, repo, fresh), "rename-s7", 1, 2, 3)
 }
+
+// renameCarries returns the commits a recorded commit is taken to be a
+// rewrite of, by sha.
+func renameCarries(t *testing.T, repo, sha string) []string {
+	t.Helper()
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id, repoID, committedAt string
+	if err := db.QueryRow(`SELECT id, repo_id, committed_at FROM commits WHERE sha = ?`, sha).Scan(&id, &repoID, &committedAt); err != nil {
+		t.Fatal(err)
+	}
+	var shas []string
+	for _, carried := range db.CarriedCommits(id, sha, repoID, committedAt, root) {
+		var carriedSHA string
+		if err := db.QueryRow(`SELECT sha FROM commits WHERE id = ?`, carried).Scan(&carriedSHA); err != nil {
+			t.Fatal(err)
+		}
+		shas = append(shas, carriedSHA)
+	}
+	return shas
+}
+
+// Two worktrees rename the same file to the same name, and an agent adds
+// lines of its own in each. Neither commit is a rewrite of the other: the
+// lines they have in common were moved by both, not added.
+func TestTheSameRenameInTwoWorktreesIsNotARewrite(t *testing.T) {
+	home := blameHome(t)
+	if _, err := store.Open(); err != nil {
+		t.Fatal(err)
+	}
+	repo, _ := blameRepo(t, home, "rename-twice")
+	blameWrite(t, filepath.Join(repo, renamedFrom), renamedBody)
+	commitRecorded(t, repo, "add the price by hand")
+	first, second := filepath.Join(home, "rename-twice-first"), filepath.Join(home, "rename-twice-second")
+	blameGit(t, repo, "worktree", "add", "-q", "-b", "first", first)
+	blameGit(t, repo, "worktree", "add", "-q", "-b", "second", second)
+
+	blameGit(t, first, "mv", renamedFrom, renamedTo)
+	agentReplace(t, "rename-s10", first, renamedTo, "// end of file\n", "// end of file\n"+renamedAdded)
+	one := commitRecorded(t, first, "rename the price and add zero")
+
+	blameGit(t, second, "mv", renamedFrom, renamedTo)
+	agentReplace(t, "rename-s11", second, renamedTo, "// end of file\n",
+		"// end of file\n\nfunction hundred(): Price\n{\n    return new Price(100);\n}\n")
+	two := commitRecorded(t, second, "rename the price and add hundred")
+
+	if carried := renameCarries(t, second, two); len(carried) != 0 {
+		t.Errorf("the second worktree's commit is taken for a rewrite of %v; it shares only moved lines with it", carried)
+	}
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recordedWith string
+	if err := db.QueryRow(`SELECT r.root_path FROM repositories r JOIN commits c ON c.repo_id = r.id WHERE c.sha = ?`, two).Scan(&recordedWith); err != nil {
+		t.Fatal(err)
+	}
+	if want, _ := filepath.EvalSymlinks(second); recordedWith != want {
+		t.Errorf("the second worktree's commit is recorded with %s, want the worktree it was made in", filepath.Base(recordedWith))
+	}
+	wantRecorded(t, one, 5, 5)
+	wantRecorded(t, two, 5, 5)
+	wantAILines(t, "blame in the first worktree", aiLines(t, first, renamedTo), "rename-s10", 15, 16, 17, 18, 19)
+	wantAILines(t, "blame in the second worktree", aiLines(t, second, renamedTo), "rename-s11", 15, 16, 17, 18, 19)
+}
+
+// A commit that renames a file and adds to it is cherry-picked onto a branch
+// where the file has its new name already. The copy adds the same lines in
+// place, and is a rewrite of the original: the rest of what the original put
+// under the new name was moved there, not added.
+func TestACherryPickOfARenameOntoTheNewNameCarriesIt(t *testing.T) {
+	repo := renameRepo(t, "rename-pick")
+	blameGit(t, repo, "checkout", "-q", "-b", "topic")
+	agentReplace(t, "rename-s12", repo, renamedTo, "// end of file\n", "// end of file\n"+renamedAdded)
+	original := commitRecorded(t, repo, "rename the price and add zero")
+
+	blameGit(t, repo, "checkout", "-q", "main")
+	blameGit(t, repo, "mv", renamedFrom, renamedTo)
+	commitRecorded(t, repo, "rename the price by hand")
+	blameGit(t, repo, "cherry-pick", original)
+	picked := blameGit(t, repo, "rev-parse", "HEAD")
+	if err := ingest.GitCommit(repo, picked); err != nil {
+		t.Fatal(err)
+	}
+
+	if carried := renameCarries(t, repo, picked); len(carried) != 1 || carried[0] != original {
+		t.Errorf("the cherry-pick carries %v, want the commit it copies", carried)
+	}
+	wantRecorded(t, picked, 5, 5)
+	wantRecorded(t, original, 5, 5)
+	wantAILines(t, "blame of the cherry-pick", aiLines(t, repo, renamedTo), "rename-s12", 15, 16, 17, 18, 19)
+}
+
+// diff.interHunkContext has git join changes that lie close together into one
+// hunk, with the unchanged lines between them. What a renamed file is
+// credited must not depend on that setting. Here the engineer's line 5 and
+// the agent's line 8 are two lines apart.
+func TestBlameOfARenamedFileWithNearbyChangesJoined(t *testing.T) {
+	repo := renameRepo(t, "rename-joined")
+	blameGit(t, repo, "config", "diff.interHunkContext", "3")
+	agentReplace(t, "rename-s13", repo, renamedTo,
+		"    private int $cents;\n", "    private int $cents;\n    private string $currency = 'EUR';\n")
+	path := filepath.Join(repo, renamedTo)
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blameWrite(t, path, strings.Replace(string(content), "class Price\n", "final class Amount\n", 1))
+	sha := commitRecorded(t, repo, "rename the price and give it a currency")
+
+	wantRecorded(t, sha, 2, 1)
+	wantAILines(t, "blame of the new name", aiLines(t, repo, renamedTo), "rename-s13", 8)
+}

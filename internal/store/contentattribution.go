@@ -142,14 +142,30 @@ type renamedFiles struct {
 // more lines than the recorded number: the caller is then without a reading
 // of the file it can credit lines from.
 func (r *renamedFiles) adds(file string, recorded int) *addedFile {
-	if r.root == "" || r.sha == "" {
+	diff, ok := r.diff(file)
+	if !ok {
 		return nil
+	}
+	for _, af := range parseCommitAdds(diff) {
+		if len(af.numbers) <= recorded {
+			return af
+		}
+	}
+	return nil
+}
+
+// diff returns what the commit changes in file compared with the file it was
+// renamed from, as a diff with no context lines. False when the commit did
+// not rename the file or git cannot say.
+func (r *renamedFiles) diff(file string) (string, bool) {
+	if r.root == "" || r.sha == "" {
+		return "", false
 	}
 	if !r.asked {
 		r.asked = true
 		stats, err := gitx.CommitStats(r.root, r.sha)
 		if err != nil {
-			return nil
+			return "", false
 		}
 		r.from = map[string]string{}
 		for _, s := range stats {
@@ -160,23 +176,21 @@ func (r *renamedFiles) adds(file string, recorded int) *addedFile {
 	}
 	from, ok := r.from[file]
 	if !ok {
-		return nil
+		return "", false
 	}
 	// The two versions are named outright, so nothing here depends on git
-	// pairing them up again. The flags are commitAdds'.
+	// pairing them up again. The flags are commitAdds', and one more: a
+	// user's diff.interHunkContext would join changes that lie close together
+	// into one hunk with the unchanged lines between them, and a hunk is read
+	// here as removed lines and added lines only.
 	out, err := gitx.Output(r.root, "-c", "core.quotePath=false", "diff",
 		"--no-color", "--no-ext-diff", "--no-textconv",
-		"--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--full-index",
+		"--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", "--full-index",
 		r.sha+"^:"+from, r.sha+":"+file)
 	if err != nil {
-		return nil
+		return "", false
 	}
-	for _, af := range parseCommitAdds(string(out)) {
-		if len(af.numbers) <= recorded {
-			return af
-		}
-	}
-	return nil
+	return string(out), true
 }
 
 // contentFiles returns the files of a commit that can be matched by

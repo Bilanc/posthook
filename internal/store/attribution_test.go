@@ -239,8 +239,12 @@ func TestAddedLinesByCommit(t *testing.T) {
 		"diff --git a/g.go b/g.go\nnew file mode 100644\n--- /dev/null\n+++ b/g.go\n@@ -0,0 +1,2 @@\n+package g\n+x := load()\n" +
 		"\x00bbb\n\n" +
 		"diff --git a/f.go b/f.go\n--- a/f.go\n+++ b/f.go\n@@ -1,0 +2 @@\n+x := load()\n"
-	got := addedLinesByCommit([]byte(out))
+	got, read := addedLinesByCommit([]byte(out))
 	const f, g = "a/f.go b/f.go", "a/g.go b/g.go"
+	// Every added line is counted, the brace and the blank one too.
+	if read["aaa"][f] != 6 || read["aaa"][g] != 2 || read["bbb"][f] != 1 || len(read["aaa"]) != 2 || len(read["bbb"]) != 1 {
+		t.Errorf("lines read as added = %v, want 6 in f and 2 in g for aaa, 1 in f for bbb", read)
+	}
 	want := map[string]map[addedLine]int{
 		"aaa": {{f, "x := load()"}: 2, {f, "++ odd"}: 1, {f, "new line"}: 1, {g, "package g"}: 1, {g, "x := load()"}: 1},
 		"bbb": {{f, "x := load()"}: 1},
