@@ -14,6 +14,7 @@ import (
 	"github.com/bilanc/posthook/internal/ingest"
 	"github.com/bilanc/posthook/internal/installers"
 	"github.com/bilanc/posthook/internal/logx"
+	"github.com/bilanc/posthook/internal/store"
 	"github.com/bilanc/posthook/internal/wslpath"
 
 	"github.com/google/uuid"
@@ -137,7 +138,11 @@ func (o wslHooksOptions) target(env wslpath.Env) (wslHookTarget, error) {
 			path:     installers.CopilotRepoHooksPath(root),
 			startDir: root,
 			install: func(b installers.WSLBridge) (installers.Result, error) {
-				return installers.InstallCopilotRepoHooks(root, b)
+				res, err := installers.InstallCopilotRepoHooks(root, b)
+				if err == nil {
+					rememberRepo(root)
+				}
+				return res, err
 			},
 			uninstall: func() (installers.Result, error) { return installers.UninstallCopilotRepoHooks(root) },
 		}, nil
@@ -153,6 +158,21 @@ func (o wslHooksOptions) target(env wslpath.Env) (wslHookTarget, error) {
 		},
 		uninstall: func() (installers.Result, error) { return installers.UninstallCopilotWSLBridge(home) },
 	}, nil
+}
+
+// rememberRepo records root in the store, as `posthook track` does. The hook
+// file can be all posthook ever leaves in a repository (no commit seen, no
+// agent event yet), and `posthook uninstall` only sweeps the repositories the
+// store knows: without this the file would stay behind, pointing at a binary
+// that is gone. Best-effort.
+func rememberRepo(root string) {
+	db, err := store.Open()
+	if err == nil {
+		_, err = db.EnsureRepository(root)
+	}
+	if err != nil {
+		logx.Debugf("wsl-hooks: register %s: %v", root, err)
+	}
 }
 
 // wslBridge describes this distribution to a Windows-side hook: its name, the

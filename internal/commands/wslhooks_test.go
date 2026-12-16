@@ -11,6 +11,7 @@ import (
 
 	"github.com/bilanc/posthook/internal/ingest"
 	"github.com/bilanc/posthook/internal/installers"
+	"github.com/bilanc/posthook/internal/store"
 	"github.com/bilanc/posthook/internal/wslpath"
 )
 
@@ -74,6 +75,10 @@ func isolateWSLHooks(t *testing.T) (home, winHome string) {
 	t.Setenv("POSTHOOK_BIN", "")
 	t.Setenv("POSTHOOK_WINDOWS_HOME", "")
 	t.Setenv("POSTHOOK_BYPASS", "1")
+	// store.Open caches one handle per process. Drop whatever an earlier
+	// test opened, so a repository registered here lands under this HOME.
+	_ = store.Close()
+	t.Cleanup(func() { _ = store.Close() })
 	return home, t.TempDir()
 }
 
@@ -215,6 +220,40 @@ func TestWSLBridgeInitLine(t *testing.T) {
 	t.Setenv("POSTHOOK_WINDOWS_HOME", filepath.Join(winHome, "nope"))
 	if line := wslBridgeInitLine(env, "/home/me/.local/bin/posthook"); !strings.Contains(line, "skipped") {
 		t.Errorf("line = %q, want a skip", line)
+	}
+}
+
+// `posthook uninstall` sweeps the repositories the store knows. A repository
+// posthook has seen nothing else of, no commit and no agent event, has to be
+// known from installing the hook alone, or its hook file is left behind
+// pointing at a binary that is gone.
+func TestWSLHooksRepoIsFoundByUninstall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("WSL-side behaviour; nothing to check on Windows itself")
+	}
+	isolateWSLHooks(t)
+	o := wslHooksOptions{repo: gitInit(t)}
+	target, err := o.target(wslpath.Env{Distro: "Ubuntu"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge := installers.WSLBridge{Distro: "Ubuntu", User: "me", Binary: "/home/me/.local/bin/posthook"}
+	if _, err := target.install(bridge); err != nil {
+		t.Fatal(err)
+	}
+
+	repos, err := knownRepos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repos) != 1 || repos[0] != target.startDir {
+		t.Fatalf("repositories uninstall would sweep = %v, want only %s", repos, target.startDir)
+	}
+	if n := sweepCopilotRepoHooks(repos); n != 1 {
+		t.Errorf("removed from %d repositories, want 1", n)
+	}
+	if _, err := os.Stat(target.path); !os.IsNotExist(err) {
+		t.Errorf("hook file still there after the sweep: %v", err)
 	}
 }
 
