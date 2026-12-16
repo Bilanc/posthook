@@ -530,8 +530,12 @@ func GitCommit(repoRoot, sha string) error {
 		return err
 	}
 
-	// Per-file numstat for totals.
-	numstat := gitx.Run(repoRoot, "show", "--numstat", "--format=", sha)
+	// Per-file numstat for totals. A renamed file is one entry, under its
+	// new name (gitx.CommitStats).
+	stats, err := gitx.CommitStats(repoRoot, sha)
+	if err != nil {
+		logx.Warnf("git show --numstat failed for %s: %v", sha, err)
+	}
 	added, removed, filesChanged := 0, 0, 0
 	type fileRow struct {
 		path    string
@@ -539,26 +543,11 @@ func GitCommit(repoRoot, sha string) error {
 		removed int
 	}
 	var perFile []fileRow
-	for _, row := range strings.Split(numstat, "\n") {
-		if strings.TrimSpace(row) == "" {
-			continue
-		}
-		cols := strings.SplitN(row, "\t", 3)
-		if len(cols) < 3 {
-			continue
-		}
-		a := 0
-		r := 0
-		if cols[0] != "-" {
-			a, _ = strconv.Atoi(cols[0])
-		}
-		if cols[1] != "-" {
-			r, _ = strconv.Atoi(cols[1])
-		}
-		added += a
-		removed += r
+	for _, f := range stats {
+		added += f.Added
+		removed += f.Removed
 		filesChanged++
-		perFile = append(perFile, fileRow{path: cols[2], added: a, removed: r})
+		perFile = append(perFile, fileRow{path: f.Path, added: f.Added, removed: f.Removed})
 	}
 
 	commitID := uuid.NewString()

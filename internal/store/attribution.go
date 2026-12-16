@@ -274,9 +274,13 @@ func (db *DB) attributeCommit(c commitRow, carried []string, merge bool) (int, e
 		adds = commitAdds(c.root, c.sha, db.contentFiles(c, files, carried))
 	}
 	content := newContentMatcher(db, c, carried)
+	renamed := &renamedFiles{root: c.root, sha: c.sha}
 	var sources []EventSource
 	for file, linesAdded := range files {
 		af := adds[file]
+		if af != nil && len(af.numbers) > linesAdded {
+			af = renamed.adds(file, linesAdded)
+		}
 		if af != nil && content.attributeFile(file, af, att) {
 			att.byContent[file] = true
 			continue
@@ -284,7 +288,7 @@ func (db *DB) attributeCommit(c commitRow, carried []string, merge bool) (int, e
 		if sources == nil {
 			sources = db.AttributionSources(c.repoID, c.committedAt, carried)
 		}
-		if err := db.attributeFileByPosition(c, file, linesAdded, af, sources, carried, att); err != nil {
+		if err := db.attributeFileByPosition(c, file, linesAdded, af, renamed, sources, carried, att); err != nil {
 			return 0, err
 		}
 	}
@@ -294,7 +298,7 @@ func (db *DB) attributeCommit(c commitRow, carried []string, merge bool) (int, e
 // attributeFileByPosition is attribution as it was before the authorship
 // map: an AI line range counts where the line number it covers is one the
 // commit added, latest edit winning per line.
-func (db *DB) attributeFileByPosition(c commitRow, file string, linesAdded int, af *addedFile, sources []EventSource, carried []string, att *attribution) error {
+func (db *DB) attributeFileByPosition(c commitRow, file string, linesAdded int, af *addedFile, renamed *renamedFiles, sources []EventSource, carried []string, att *attribution) error {
 	var cands []candRange
 	for _, src := range sources {
 		more, err := db.candidateRanges(c.id, src.RepoID, file, src.Until, carried)
@@ -318,14 +322,21 @@ func (db *DB) attributeFileByPosition(c commitRow, file string, linesAdded int, 
 	var added map[int]bool
 	haveHunks := false
 	normAt := map[int]uint64{}
+	if af == nil {
+		added, haveHunks = addedLineSet(c.root, c.sha, file)
+		if haveHunks && len(added) > linesAdded {
+			// The commit renamed the file (see renamedFiles). Without the
+			// lines it adds to the file it was renamed from, what is left
+			// is the capped fallback below.
+			af, haveHunks = renamed.adds(file, linesAdded), false
+		}
+	}
 	if af != nil {
 		added, haveHunks = make(map[int]bool, len(af.numbers)), true
 		for k, n := range af.numbers {
 			added[n] = true
 			normAt[n] = af.norms[k]
 		}
-	} else {
-		added, haveHunks = addedLineSet(c.root, c.sha, file)
 	}
 	if haveHunks {
 		// Intersect AI ranges with the lines C actually added, de-duping
@@ -990,8 +1001,9 @@ func (db *DB) CarriedCommits(commitID, sha, repoID, committedAt, root string) []
 	var paths []string
 	for path, adds := range files {
 		budget -= adds
-		// A path git printed as a rename ("a => b") or with a newline in it
-		// cannot be named to git here; such a file is left out of the
+		// A path recorded as git prints a rename ("a => b"), as commits
+		// recorded before renames were read by name are, or with a newline
+		// in it cannot be named to git here; such a file is left out of the
 		// comparison.
 		if !strings.Contains(path, " => ") && !strings.ContainsAny(path, "\n\x00") {
 			paths = append(paths, path)

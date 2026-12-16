@@ -91,8 +91,9 @@ func commitAdds(root, sha string, files []string) map[string]*addedFile {
 	stdin.WriteString(sha + "\n--\n")
 	named := 0
 	for _, file := range files {
-		// A path git printed as a rename ("a => b") or with a newline in it
-		// cannot be named to git here.
+		// A path recorded as git prints a rename ("a => b"), as commits
+		// recorded before renames were read by name are, or with a newline
+		// in it cannot be named to git here.
 		if strings.Contains(file, " => ") || strings.ContainsAny(file, "\n\x00") {
 			continue
 		}
@@ -110,6 +111,72 @@ func commitAdds(root, sha string, files []string) map[string]*addedFile {
 		return nil
 	}
 	return parseCommitAdds(string(out))
+}
+
+// renamedFiles reads what a commit adds to the files it renamed.
+//
+// A commit is recorded with a renamed file under its new name, and as adding
+// to it only the lines the file did not have under its old name
+// (gitx.CommitStats). commitAdds and addedLineSet read a file on its own,
+// though, and on its own a renamed file is a new one that is added from its
+// first line to its last. Crediting from that reading would give an agent
+// lines that were only moved: an agent that writes the file out under the new
+// name has, as far as its edit says, written all of them. It would also
+// credit more lines than the commit is recorded as adding, and
+// `AI lines / additions` would leave [0,1].
+//
+// So when a file reads as adding more lines than are on record for it, it is
+// read again, compared with the file it was renamed from. git is only asked
+// which file that is then, once per commit: a commit that renames nothing
+// costs no extra call.
+type renamedFiles struct {
+	root, sha string
+	asked     bool
+	// from is the old path of each file the commit renamed, by new path.
+	from map[string]string
+}
+
+// adds returns the lines the commit adds to file compared with the file it
+// was renamed from, in the commit's line numbers. nil when the commit did not
+// rename the file, when git cannot say, or when that comparison too shows
+// more lines than the recorded number: the caller is then without a reading
+// of the file it can credit lines from.
+func (r *renamedFiles) adds(file string, recorded int) *addedFile {
+	if r.root == "" || r.sha == "" {
+		return nil
+	}
+	if !r.asked {
+		r.asked = true
+		stats, err := gitx.CommitStats(r.root, r.sha)
+		if err != nil {
+			return nil
+		}
+		r.from = map[string]string{}
+		for _, s := range stats {
+			if s.From != "" {
+				r.from[s.Path] = s.From
+			}
+		}
+	}
+	from, ok := r.from[file]
+	if !ok {
+		return nil
+	}
+	// The two versions are named outright, so nothing here depends on git
+	// pairing them up again. The flags are commitAdds'.
+	out, err := gitx.Output(r.root, "-c", "core.quotePath=false", "diff",
+		"--no-color", "--no-ext-diff", "--no-textconv",
+		"--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--full-index",
+		r.sha+"^:"+from, r.sha+":"+file)
+	if err != nil {
+		return nil
+	}
+	for _, af := range parseCommitAdds(string(out)) {
+		if len(af.numbers) <= recorded {
+			return af
+		}
+	}
+	return nil
 }
 
 // contentFiles returns the files of a commit that can be matched by
