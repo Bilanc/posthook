@@ -312,79 +312,92 @@ func MergeTracking(repoRoot string) error {
 // that it says what a real run would do without doing any of it: no ref of
 // repoRoot is created, moved or deleted, the notes refs least of all.
 //
+// published is what remote's notes ref holds (see Published).
+//
 // The remote's notes are downloaded into repoRoot's object store, where
 // nothing points at them (as `git fetch --dry-run` downloads what it would
 // fetch). The throwaway repository borrows repoRoot's objects and has refs
-// of its own, and the merge is made there. Call discard when done with it.
-func Preview(repoRoot, remote string) (scratch string, discard func(), err error) {
-	if remote == "" {
-		remote = "origin"
+// of its own, and the merge is made there. It is marked as this process's
+// own (gitx.OwnRepository): a variable in the environment that points git
+// at a repository (GIT_DIR, GIT_COMMON_DIR) points it at repoRoot, and must
+// not reach the commands meant for the throwaway one. Call discard when
+// done with it.
+func Preview(repoRoot, remote string) (scratch, published string, discard func(), err error) {
+	if published, err = Published(repoRoot, remote); err != nil {
+		return "", "", nil, err
 	}
-	if os.Getenv("GIT_DIR") != "" {
-		// With GIT_DIR set every git command works on that repository,
-		// wherever it is run: the merge meant for the throwaway one too.
-		return "", nil, errors.New("GIT_DIR is set, so the remote's notes cannot be read into a repository of their own; unset it, or pass --no-fetch")
-	}
-	tip, err := remoteTip(repoRoot, remote)
-	if err != nil {
-		logx.Debugf("notes: ls-remote %s: %v", remote, err)
-		return "", nil, err
-	}
-	if tip == "" {
-		// No notes on the remote. A fetch then leaves the tracking ref as
-		// it is, and that is what gets merged.
-		tip = gitx.Run(repoRoot, "rev-parse", "--verify", "--quiet", TrackingRef)
-	} else if have, _ := gitx.HasObject(repoRoot, tip); !have {
-		// --refmap= is what keeps this fetch from moving the tracking ref
-		// that a configured refspec (EnsureRefspec) maps the notes to.
-		if _, err := runTimed(repoRoot, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=", remote, paths.NotesRef); err != nil {
-			logx.Debugf("notes: fetch from %s: %v", remote, err)
-			return "", nil, err
-		}
-		if have, _ := gitx.HasObject(repoRoot, tip); !have {
-			return "", nil, fmt.Errorf("the notes on %s changed while they were read; run it again", remote)
-		}
+	// A fetch from a remote without notes leaves the tracking ref as it is,
+	// and that is what gets merged then.
+	tracking := published
+	if tracking == "" {
+		tracking = gitx.Run(repoRoot, "rev-parse", "--verify", "--quiet", TrackingRef)
 	}
 
-	scratch, err = os.MkdirTemp("", "posthook-notes-preview-")
-	if err != nil {
-		return "", nil, err
+	if scratch, err = os.MkdirTemp("", "posthook-notes-preview-"); err != nil {
+		return "", "", nil, err
 	}
-	discard = func() { _ = os.RemoveAll(scratch) }
-	if err := borrowObjects(scratch, repoRoot); err != nil {
-		discard()
-		return "", nil, err
+	forget := gitx.OwnRepository(scratch)
+	discard = func() {
+		forget()
+		_ = os.RemoveAll(scratch)
 	}
-	if local := gitx.Run(repoRoot, "rev-parse", "--verify", "--quiet", paths.NotesRef); local != "" {
-		_, err = runLocal(scratch, "update-ref", paths.NotesRef, local)
+	if err = borrowObjects(scratch, repoRoot); err == nil {
+		if local := gitx.Run(repoRoot, "rev-parse", "--verify", "--quiet", paths.NotesRef); local != "" {
+			_, err = runLocal(scratch, "update-ref", paths.NotesRef, local)
+		}
 	}
-	if err == nil && tip != "" {
-		_, err = runLocal(scratch, "update-ref", TrackingRef, tip)
+	if err == nil && tracking != "" {
+		_, err = runLocal(scratch, "update-ref", TrackingRef, tracking)
 	}
 	if err == nil {
 		err = MergeTracking(scratch)
 	}
 	if err != nil {
 		discard()
-		return "", nil, err
+		return "", "", nil, err
 	}
-	return scratch, discard, nil
+	return scratch, published, discard, nil
 }
 
-// remoteTip asks remote what its notes ref points at. Empty when it has no
-// notes yet.
-func remoteTip(repoRoot, remote string) (string, error) {
+// Published asks remote what its notes ref holds right now and returns the
+// commit it is at, with that commit in repoRoot's object store. Empty when
+// the remote has no notes ref.
+//
+// The tracking ref cannot answer this. There is one for all remotes, and a
+// fetch from a remote without notes leaves it where the last fetch from
+// another remote put it. No ref of repoRoot is moved.
+func Published(repoRoot, remote string) (string, error) {
+	if remote == "" {
+		remote = "origin"
+	}
 	out, err := runTimed(repoRoot, "ls-remote", remote, paths.NotesRef)
 	if err != nil {
+		logx.Debugf("notes: ls-remote %s: %v", remote, err)
 		return "", err
 	}
+	tip := ""
 	for _, line := range strings.Split(out, "\n") {
 		// The pattern also matches a ref that only ends in the name.
 		if sha, ref, ok := strings.Cut(strings.TrimSpace(line), "\t"); ok && ref == paths.NotesRef && objectNameRE.MatchString(sha) {
-			return sha, nil
+			tip = sha
 		}
 	}
-	return "", nil
+	if tip == "" {
+		return "", nil
+	}
+	if have, _ := gitx.HasObject(repoRoot, tip); have {
+		return tip, nil
+	}
+	// --refmap= is what keeps this fetch from moving the tracking ref that a
+	// configured refspec (EnsureRefspec) maps the notes to.
+	if _, err := runTimed(repoRoot, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=", remote, paths.NotesRef); err != nil {
+		logx.Debugf("notes: fetch from %s: %v", remote, err)
+		return "", err
+	}
+	if have, _ := gitx.HasObject(repoRoot, tip); !have {
+		return "", fmt.Errorf("the notes on %s changed while they were read; run it again", remote)
+	}
+	return tip, nil
 }
 
 // borrowObjects makes dir an empty repository that reads the objects of the
@@ -398,8 +411,22 @@ func borrowObjects(dir, repoRoot string) error {
 	if !filepath.IsAbs(objects) {
 		objects = filepath.Join(repoRoot, objects)
 	}
-	if objects, _ = filepath.Abs(objects); strings.ContainsAny(objects, "\n") {
-		return errors.New("cannot borrow the objects of a repository with a line break in its path")
+	objects, _ = filepath.Abs(objects)
+	// Where repoRoot reads objects from is where dir has to: its object
+	// store, and the stores the environment adds to it for repoRoot. dir's
+	// own commands run without that part of the environment.
+	borrowed := append([]string{objects}, filepath.SplitList(os.Getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES"))...)
+	var alternates strings.Builder
+	for _, store := range borrowed {
+		// One store per line. A path the file cannot hold as it is (a line
+		// break in it, or a quote in front) is left out.
+		if store == "" || !filepath.IsAbs(store) || strings.ContainsAny(store, "\n") || strings.HasPrefix(store, `"`) {
+			continue
+		}
+		alternates.WriteString(filepath.ToSlash(store) + "\n")
+	}
+	if !strings.HasPrefix(alternates.String(), filepath.ToSlash(objects)+"\n") {
+		return errors.New("cannot borrow the objects of the repository at " + repoRoot)
 	}
 	// No template: nobody's hooks belong in it. The same object names as the
 	// repository it borrows from, whatever new repositories get by default;
@@ -420,39 +447,51 @@ func borrowObjects(dir, repoRoot string) error {
 	if err := os.MkdirAll(info, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(info, "alternates"), []byte(filepath.ToSlash(objects)+"\n"), 0o644)
+	return os.WriteFile(filepath.Join(info, "alternates"), []byte(alternates.String()), 0o644)
 }
 
 // Unpublished returns those of commits whose note in the local notes ref is
-// not the note the tracking ref has for them: it has none, or another one.
-// Right after a Fetch the tracking ref is what the remote has, and these are
-// the notes a push would bring it.
-func Unpublished(repoRoot string, commits []string) []string {
-	local := listNotes(repoRoot, paths.NotesRef)
+// not the note published has for them: it has none, or another one. These
+// are the notes a push would bring the remote. published is the commit the
+// remote's notes ref is at (Published), empty for a remote without notes,
+// which lacks every note there is.
+func Unpublished(repoRoot string, commits []string, published string) []string {
+	local := notesAt(repoRoot, paths.NotesRef)
 	if len(local) == 0 {
 		return nil
 	}
-	tracking := listNotes(repoRoot, TrackingRef)
+	there := map[string]string{}
+	if published != "" {
+		there = notesAt(repoRoot, published)
+	}
 	var out []string
 	for _, sha := range commits {
-		if blob, ok := local[sha]; ok && tracking[sha] != blob {
+		if blob, ok := local[sha]; ok && there[sha] != blob {
 			out = append(out, sha)
 		}
 	}
 	return out
 }
 
-// listNotes returns the note of every commit that has one in ref, by commit.
-// Empty when the ref does not exist.
-func listNotes(repoRoot, ref string) map[string]string {
+// notesAt returns the note of every commit that has one in the notes tree
+// of rev (a notes ref, or a commit of one), by commit. Empty when there is
+// no such revision.
+func notesAt(repoRoot, rev string) map[string]string {
 	listed := map[string]string{}
-	out, err := gitx.Output(repoRoot, "notes", "--ref="+ref, "list")
+	out, err := gitx.Output(repoRoot, "ls-tree", "-r", rev)
 	if err != nil {
 		return listed
 	}
 	for _, line := range strings.Split(string(out), "\n") {
-		if blob, commit, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
-			listed[commit] = blob
+		// "<mode> blob <note>\t<the commit's name, cut by slashes as the
+		// notes tree fans out>"
+		meta, path, ok := strings.Cut(line, "\t")
+		fields := strings.Fields(meta)
+		if !ok || len(fields) != 3 || fields[1] != "blob" {
+			continue
+		}
+		if commit := strings.ReplaceAll(path, "/", ""); objectNameRE.MatchString(commit) {
+			listed[commit] = fields[2]
 		}
 	}
 	return listed
@@ -669,7 +708,7 @@ func regexpQuote(value string) string {
 func runLocal(repoRoot string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = repoRoot
-	cmd.Env = gitx.BypassEnv()
+	cmd.Env = gitx.Env(repoRoot)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", wrap(args, out, err)
@@ -693,7 +732,7 @@ func runCommitting(repoRoot string, stdin []byte, args ...string) (string, error
 	run := func(extra []string) ([]byte, error) {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = repoRoot
-		cmd.Env = append(gitx.BypassEnv(), extra...)
+		cmd.Env = append(gitx.Env(repoRoot), extra...)
 		if stdin != nil {
 			cmd.Stdin = bytes.NewReader(stdin)
 		}
@@ -725,7 +764,7 @@ func runWithin(timeout time.Duration, repoRoot string, args ...string) (string, 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = repoRoot
-	cmd.Env = append(gitx.BypassEnv(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(gitx.Env(repoRoot), "GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", wrap(args, out, err)

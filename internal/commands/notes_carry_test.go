@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -363,6 +364,32 @@ func TestNotesCarryWithoutTheOriginals(t *testing.T) {
 	}
 }
 
+// captureStdout returns what fn printed to standard output.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = write
+	printed := make(chan string)
+	go func() {
+		out, _ := io.ReadAll(read)
+		printed <- string(out)
+	}()
+	func() {
+		defer func() {
+			os.Stdout = stdout
+			write.Close()
+		}()
+		fn()
+	}()
+	out := <-printed
+	read.Close()
+	return out
+}
+
 // allRefs lists every ref of the repository and what it points at.
 func allRefs(t *testing.T, dir string) string {
 	t.Helper()
@@ -435,6 +462,34 @@ func TestNotesCarryDryRunMovesNoRef(t *testing.T) {
 	}
 	if blameGit(t, remote, "rev-parse", paths.NotesRef) != remoteTip {
 		t.Error("a dry run pushed")
+	}
+
+	// The same with git pinned to the clone from outside, as a hook or a
+	// wrapper script pins it. The variables are meant for the clone: the
+	// preview's own repository must not be carried back to it by them, for
+	// its refs or for what its merge writes.
+	objects := blameGit(t, dev, "count-objects", "-v")
+	for _, pinned := range [][]string{{"GIT_DIR"}, {"GIT_COMMON_DIR"}, {"GIT_DIR", "GIT_COMMON_DIR"}} {
+		for _, name := range pinned {
+			t.Setenv(name, filepath.Join(dev, ".git"))
+		}
+		done, err := runNotesCarry(dev, carryOptions{remote: "origin", dryRun: true})
+		for _, name := range pinned {
+			os.Unsetenv(name)
+		}
+		if err != nil || len(done) != 0 {
+			t.Errorf("a dry run with %v set: carried %+v, error %v", pinned, done, err)
+		}
+		if after := allRefs(t, dev); after != refs {
+			t.Errorf("a dry run with %v set changed the refs of the clone:\n before:\n%s\n after:\n%s", pinned, refs, after)
+		}
+		if !derivedNote(t, dev, squash) {
+			t.Errorf("a dry run with %v set replaced the local note", pinned)
+		}
+		// What it needed from the remote the first dry run downloaded.
+		if after := blameGit(t, dev, "count-objects", "-v"); after != objects {
+			t.Errorf("a dry run with %v set wrote into the clone's object store:\n before:\n%s\n after:\n%s", pinned, objects, after)
+		}
 	}
 
 	// The real run is what brings the remote's note in.
@@ -516,6 +571,73 @@ func TestNotesCarryPushesWhatAnEarlierRunLeftHere(t *testing.T) {
 			t.Fatal("the note was not pushed by the run after the one whose push failed")
 		}
 	})
+}
+
+// Whether a note is published is asked of the remote the run is for. A clone
+// keeps one tracking ref for the notes of all its remotes, and a fetch from
+// a remote without notes leaves it as it was: after a run for the first
+// remote it says the note is published, and for a fork that has no notes yet
+// that is not so.
+func TestNotesCarryToARemoteThatHasNoNotesYet(t *testing.T) {
+	remote, squash := squashOfAnAgentBranch(t, "ci-fork")
+	ci := ciClone(t, remote)
+	if done := carryIn(t, ci, carryOptions{}); len(done) != 1 || !hasNote(remote, squash) {
+		t.Fatalf("test setup: carried %+v, want the squash commit's note on the first remote", done)
+	}
+	// The next fetch from the first remote brings the note into the
+	// tracking ref.
+	if err := notes.Fetch(ci, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	if blameGit(t, ci, "rev-parse", notes.TrackingRef) != blameGit(t, ci, "rev-parse", paths.NotesRef) {
+		t.Fatal("test setup: the tracking ref does not hold the note")
+	}
+
+	// A second remote with the same commits and no notes.
+	fork := filepath.Join(t.TempDir(), "fork.git")
+	blameGit(t, filepath.Dir(fork), "init", "-q", "--bare", "--initial-branch=main", fork)
+	blameGit(t, ci, "remote", "add", "fork", "file://"+fork)
+	blameGit(t, ci, "push", "-q", "fork", "HEAD:refs/heads/main")
+
+	// A dry run says the note would go there, and sends nothing.
+	refs := allRefs(t, ci)
+	out := captureStdout(t, func() {
+		if done := carryIn(t, ci, carryOptions{remote: "fork", dryRun: true}); len(done) != 0 {
+			t.Errorf("a dry run derived %+v again", done)
+		}
+	})
+	if !strings.Contains(out, "would publish "+shortSha(squash)) || !strings.Contains(out, "not on fork yet") {
+		t.Errorf("a dry run for the fork printed %q, want the note announced as waiting", out)
+	}
+	if after := allRefs(t, ci); after != refs || hasNote(fork, squash) {
+		t.Errorf("a dry run changed a ref here or pushed:\n before:\n%s\n after:\n%s", refs, after)
+	}
+
+	// The run for the fork pushes the note there, without deriving again.
+	written := blameGit(t, ci, "notes", "--ref="+paths.NotesRef, "list", squash)
+	if done := carryIn(t, ci, carryOptions{remote: "fork"}); len(done) != 0 {
+		t.Errorf("the run for the fork derived %+v again", done)
+	}
+	if !hasNote(fork, squash) {
+		t.Fatal("the note was not pushed to the remote that had no notes")
+	}
+	if got := blameGit(t, fork, "notes", "--ref="+paths.NotesRef, "list", squash); got != written {
+		t.Errorf("the note on the fork is %s, the one here is %s", got, written)
+	}
+
+	// Once it is on both, a run for either has nothing to push.
+	for _, name := range []string{"fork", "origin"} {
+		url := blameGit(t, ci, "remote", "get-url", name)
+		tip := blameGit(t, strings.TrimPrefix(url, "file://"), "rev-parse", paths.NotesRef)
+		out := captureStdout(t, func() {
+			if done := carryIn(t, ci, carryOptions{remote: name}); len(done) != 0 {
+				t.Errorf("a run for %s derived %+v again", name, done)
+			}
+		})
+		if strings.Contains(out, "publish") || blameGit(t, strings.TrimPrefix(url, "file://"), "rev-parse", paths.NotesRef) != tip {
+			t.Errorf("a run for %s, which has the note, printed %q or moved its notes", name, out)
+		}
+	}
 }
 
 // --no-fetch keeps the run off the remote from start to end: nothing is

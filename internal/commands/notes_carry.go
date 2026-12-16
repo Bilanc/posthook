@@ -112,15 +112,19 @@ func runNotesCarry(root string, opts carryOptions) ([]carriedCommit, error) {
 	// notes as a fetch would leave them, so the preview says what a real run
 	// would do and no ref of root moves.
 	notesRoot := root
+	// published is the commit the remote's notes ref is at, empty when the
+	// remote has no notes. A dry run knows it from the start; a real run
+	// asks only when it has a note that may need pushing.
+	published, asked := "", false
 	switch {
 	case opts.noFetch:
 	case opts.dryRun:
-		scratch, discard, err := notes.Preview(root, remote)
+		scratch, tip, discard, err := notes.Preview(root, remote)
 		if err != nil {
 			return nil, fmt.Errorf("read attribution notes from %s: %w", remote, err)
 		}
 		defer discard()
-		notesRoot = scratch
+		notesRoot, published, asked = scratch, tip, true
 	default:
 		// The remote's notes are what there is to derive from, and they say
 		// which commits somebody has already written a note for.
@@ -170,13 +174,25 @@ func runNotesCarry(root string, opts carryOptions) ([]carriedCommit, error) {
 	// A commit with a note is not derived for again, but a note that an
 	// earlier run derived here may not have reached the remote: that run was
 	// told not to push, or its push failed. Whether a note was written and
-	// whether it was published are two questions, and this is the second.
+	// whether it was published are two questions, and this is the second. It
+	// is put to the remote itself. The tracking ref is one for all remotes,
+	// and after a fetch from a remote without notes it still holds what
+	// another remote has.
 	var waiting []string
 	if !opts.noFetch && !opts.noPush {
-		for _, sha := range notes.Unpublished(notesRoot, commits) {
+		var carriedHere []string
+		for _, sha := range commits {
 			if index.Note(sha).Derived() {
-				waiting = append(waiting, sha)
+				carriedHere = append(carriedHere, sha)
 			}
+		}
+		if len(carriedHere) > 0 && !asked {
+			if published, err = notes.Published(root, remote); err != nil {
+				return nil, fmt.Errorf("read the attribution notes on %s: %w", remote, err)
+			}
+		}
+		if len(carriedHere) > 0 {
+			waiting = notes.Unpublished(notesRoot, carriedHere, published)
 		}
 	}
 
