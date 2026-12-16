@@ -222,6 +222,7 @@ func TestNotesAreCommittedWhereGitHasNoIdentity(t *testing.T) {
 	mustPush(t, a)
 
 	// b is the runner: git may not make a name up, and none is configured.
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "gitconfig"))
 	git(t, b, "config", "user.useConfigOnly", "true")
 	git(t, b, "fetch", "-q", "origin", "main")
 	plain := exec.Command("git", "notes", "--ref="+paths.NotesRef, "add", "-m", "x", sha)
