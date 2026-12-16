@@ -701,3 +701,30 @@ func TestInstallCopilotRepoHooksRefusesWhereIgnoreRulesBringTheFileBack(t *testi
 		t.Errorf("git status = %q, want only the .gitignore shown", status)
 	}
 }
+
+// An install that fails leaves the repository as it was. The rule goes into
+// info/exclude before the file is merged, so a merge that fails must take it
+// out again, or git stops showing a file of the user's that posthook never
+// wrote to.
+func TestInstallCopilotRepoHooksThatFailsLeavesTheExcludeAsItWas(t *testing.T) {
+	isolate(t)
+	repo := initRepo(t)
+	exclude := filepath.Join(repo, ".git", "info", "exclude")
+	mustWrite(t, exclude, "*.swp\n")
+	path := CopilotRepoHooksPath(repo)
+	const theirs = `{"version": 1, "hooks": {},}` // a trailing comma: not JSON
+	mustWrite(t, path, theirs)
+
+	if _, err := InstallCopilotRepoHooks(repo, testBridge); err == nil {
+		t.Fatal("a hook file that is not JSON was merged into")
+	}
+	if got := readFile(t, path); got != theirs {
+		t.Errorf("the user's file was changed: %q", got)
+	}
+	if got := readFile(t, exclude); got != "*.swp\n" {
+		t.Errorf("a failed install left its rule in info/exclude: %q", got)
+	}
+	if status := git(t, repo, "status", "--porcelain", "--untracked-files=all"); status != "?? .github/hooks/posthook.json" {
+		t.Errorf("git status = %q, want the user's file still shown", status)
+	}
+}

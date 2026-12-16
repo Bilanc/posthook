@@ -342,9 +342,11 @@ func InstallCopilotRepoHooks(repoRoot string, b WSLBridge) (Result, error) {
 	}
 	changed, err := mergeCopilotHookFile(path, copilotBridgeHookTypes, b.repoEntry)
 	if err != nil {
-		if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
-			undoExclude()
-		}
+		// A merge that fails has not touched the file: it is read first and
+		// replaced in one step. So the rule this run added goes too, and git
+		// shows whatever is there, a file of the user's that would not
+		// parse for one, as it did before.
+		undoExclude()
 		return Result{}, err
 	}
 	msg := "GitHub Copilot repository hooks: already up to date"
