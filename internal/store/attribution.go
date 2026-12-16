@@ -910,7 +910,9 @@ const CheckoutsOf = `(
 //   - more than half of the lines it adds to those files are lines this
 //     commit adds too, to the same file. Lines are compared as text without
 //     their surrounding whitespace, and a line with no letter or digit in it
-//     is not counted.
+//     is not counted. Nor are the lines of a file the commit renamed that
+//     the file had under its old name already: those were moved, not added
+//     (withoutMovedLines).
 //
 // The last test is what tells a rewrite from a commit that only touches the
 // same file: work on another branch, a branch merged by squash on the server
@@ -921,6 +923,7 @@ const CheckoutsOf = `(
 // same files are this commit's recorded parents, and the store alone settles
 // that: no git call. Only earlier commits that are not on that chain cost
 // one `git log -p`, and each one whose lines match costs a `git merge-base`.
+// A commit among them that renamed one of the files costs two calls more.
 // With no access to the repository the answer is none: every earlier commit
 // closes the window.
 func (db *DB) CarriedCommits(commitID, sha, repoID, committedAt, root string) []string {
@@ -1037,18 +1040,25 @@ func (db *DB) CarriedCommits(commitID, sha, repoID, committedAt, root string) []
 	for _, path := range paths {
 		stdin.WriteString(path + "\n")
 	}
+	// The a/ and b/ prefixes and unquoted paths are asked for by name, as in
+	// commitAdds: withoutMovedLines finds a file in this diff by its header.
 	out, err := gitx.OutputWithInput(root, stdin.String(),
-		"--literal-pathspecs", "log", "--ignore-missing", "--no-walk=unsorted", "--format=%x00%H",
+		"--literal-pathspecs", "-c", "core.quotePath=false", "log", "--ignore-missing", "--no-walk=unsorted", "--format=%x00%H",
 		"-p", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-		"--stdin")
+		"--src-prefix=a/", "--dst-prefix=b/", "--stdin")
 	if err != nil {
 		return nil
 	}
-	added := addedLinesByCommit(out)
+	added, read := addedLinesByCommit(out)
 	mine := added[sha]
+	withoutMovedLines(root, sha, paths, files, mine, read[sha])
 	var carried []string
 	for _, e := range candidates {
-		if !carries(mine, added[e.sha]) {
+		theirs := added[e.sha]
+		if recorded, err := db.commitFilesWithAdds(e.id); err == nil {
+			withoutMovedLines(root, e.sha, paths, recorded, theirs, read[e.sha])
+		}
+		if !carries(mine, theirs) {
 			continue
 		}
 		// An ancestor whose lines this commit adds again (a revert that was
@@ -1070,17 +1080,20 @@ type addedLine struct{ file, text string }
 // --unified=0` and returns, per commit, the lines it adds to each file and
 // how often: trimmed of surrounding whitespace, and without the lines that
 // have no letter or digit in them (a lone brace, a blank line), which say
-// nothing about whose work a commit carries.
-func addedLinesByCommit(out []byte) map[string]map[addedLine]int {
-	added := map[string]map[addedLine]int{}
+// nothing about whose work a commit carries. read is, per commit and file,
+// the number of lines the diff shows as added, those lines included.
+func addedLinesByCommit(out []byte) (added map[string]map[addedLine]int, read map[string]map[string]int) {
+	added, read = map[string]map[addedLine]int{}, map[string]map[string]int{}
 	var current map[addedLine]int
+	var count map[string]int
 	file := ""
 	inHunk := false
 	for _, line := range strings.Split(string(out), "\n") {
 		switch {
 		case strings.HasPrefix(line, "\x00"):
-			current = map[addedLine]int{}
-			added[strings.TrimSpace(line[1:])] = current
+			current, count = map[addedLine]int{}, map[string]int{}
+			commit := strings.TrimSpace(line[1:])
+			added[commit], read[commit] = current, count
 			file, inHunk = "", false
 		case strings.HasPrefix(line, "diff --git "):
 			// Inside a hunk every line starts with "+", "-" or "\", so this
@@ -1090,13 +1103,70 @@ func addedLinesByCommit(out []byte) map[string]map[addedLine]int {
 		case strings.HasPrefix(line, "@@"):
 			inHunk = true
 		case inHunk && current != nil && strings.HasPrefix(line, "+"):
-			text := strings.TrimSpace(line[1:])
-			if strings.IndexFunc(text, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0 {
+			count[file]++
+			if text, ok := comparedText(line[1:]); ok {
 				current[addedLine{file, text}]++
 			}
 		}
 	}
-	return added
+	return added, read
+}
+
+// comparedText is an added line as commits are compared by it: without its
+// surrounding whitespace. False for a line with no letter or digit in it.
+func comparedText(line string) (string, bool) {
+	text := strings.TrimSpace(line)
+	return text, strings.IndexFunc(text, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0
+}
+
+// withoutMovedLines corrects lines, what one commit reads as adding to the
+// files at paths in CarriedCommits' diff, for the files the commit renamed.
+//
+// That diff reads each file on its own, and on its own a renamed file is a
+// new one, added from its first line to its last. Two commits that move the
+// same file to the same name would share nearly all of it and pass for a
+// rewrite of one another, however different the lines each adds. A commit
+// that moves a file would share too little with a copy of itself made where
+// the file has its new name already. So a renamed file is compared by what
+// the commit adds to it: the lines it did not have under its old name
+// (renamedFiles).
+//
+// read is how many lines each file reads as adding, by its header in the
+// diff, and recorded how many the commit is recorded as adding to each path.
+// A renamed file reads as more, and only then is git asked, so a commit that
+// renames nothing costs no call. A file whose path git prints quoted even so
+// (a control character, a double quote or a backslash in its name) is not
+// found by its header, and is left as read.
+func withoutMovedLines(root, sha string, paths []string, recorded map[string]int, lines map[addedLine]int, read map[string]int) {
+	renamed := &renamedFiles{root: root, sha: sha}
+	for _, path := range paths {
+		header := "a/" + path + " b/" + path
+		if read[header] <= recorded[path] {
+			continue
+		}
+		diff, ok := renamed.diff(path)
+		if !ok {
+			continue
+		}
+		for line := range lines {
+			if line.file == header {
+				delete(lines, line)
+			}
+		}
+		// One file's diff: past its first hunk header there are only hunks,
+		// in which every line starts with "+", "-", "\" or "@@".
+		inHunk := false
+		for _, line := range strings.Split(diff, "\n") {
+			switch {
+			case strings.HasPrefix(line, "@@"):
+				inHunk = true
+			case inHunk && strings.HasPrefix(line, "+"):
+				if text, ok := comparedText(line[1:]); ok {
+					lines[addedLine{header, text}]++
+				}
+			}
+		}
+	}
 }
 
 // carries reports whether more than half of the lines theirs adds are lines
