@@ -199,6 +199,58 @@ func TestUninstallCopilotWSLBridgeKeepsWhatTheUserAdded(t *testing.T) {
 	}
 }
 
+// `posthook wsl-hooks` creates .copilot on a Windows side that has no Copilot
+// CLI. Removing the hook has to take the empty directories with it, or the
+// next `posthook init` finds Copilot there from posthook's own leftover.
+func TestUninstallCopilotWSLBridgeLeavesNoEmptyDirectories(t *testing.T) {
+	isolate(t)
+	winHome := t.TempDir()
+	copilotDir := filepath.Join(winHome, ".copilot")
+	if _, err := InstallCopilotWSLBridge(winHome, testBridge); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UninstallCopilotWSLBridge(winHome); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(copilotDir); !os.IsNotExist(err) {
+		t.Errorf(".copilot, which only posthook wrote into, is still there: %v", err)
+	}
+	if DetectCopilotOnWindows(winHome) {
+		t.Error("Copilot is detected from what an uninstall left behind")
+	}
+
+	// Copilot CLI's own files, and someone else's hook file, stay where
+	// they are.
+	otherHook := filepath.Join(copilotDir, "hooks", "lint.json")
+	mustWrite(t, otherHook, `{"version":1}`)
+	if _, err := InstallCopilotWSLBridge(winHome, testBridge); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UninstallCopilotWSLBridge(winHome); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(otherHook); err != nil {
+		t.Errorf("another hook file went with posthook's: %v", err)
+	}
+	if err := os.Remove(otherHook); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(copilotDir, "config.json")
+	mustWrite(t, config, `{}`)
+	if _, err := InstallCopilotWSLBridge(winHome, testBridge); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UninstallCopilotWSLBridge(winHome); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(config); err != nil {
+		t.Errorf("Copilot CLI's own file went with the hook: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(copilotDir, "hooks")); !os.IsNotExist(err) {
+		t.Errorf("the empty hooks directory is still there: %v", err)
+	}
+}
+
 func TestDetectCopilotOnWindows(t *testing.T) {
 	winHome := t.TempDir()
 	if DetectCopilotOnWindows(winHome) {

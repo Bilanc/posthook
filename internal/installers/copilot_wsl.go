@@ -178,9 +178,23 @@ func InstallCopilotWSLBridge(windowsHome string, b WSLBridge) (Result, error) {
 }
 
 // UninstallCopilotWSLBridge removes the forwarding hook from the Windows
-// user's Copilot hook directory.
+// user's Copilot hook directory, and the directories it was written into if
+// they are now empty. `posthook wsl-hooks` installs with no Copilot on the
+// Windows side and creates .copilot to do it, the directory
+// DetectCopilotOnWindows takes as a sign of Copilot CLI: left behind, it
+// would have the next `posthook init` find a Copilot that was never there.
 func UninstallCopilotWSLBridge(windowsHome string) (Result, error) {
-	return removeCopilotHookFile(CopilotWSLBridgePath(windowsHome), "GitHub Copilot on Windows")
+	path := CopilotWSLBridgePath(windowsHome)
+	res, err := removeCopilotHookFile(path, "GitHub Copilot on Windows")
+	if err != nil {
+		return Result{}, err
+	}
+	if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+		// os.Remove only removes an empty directory, which is the point.
+		_ = os.Remove(filepath.Dir(path))
+		_ = os.Remove(filepath.Dir(filepath.Dir(path)))
+	}
+	return res, nil
 }
 
 // CopilotRepoHooksPath is posthook's hook file in a repository.
