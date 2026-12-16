@@ -187,15 +187,27 @@ func deliverFromWSL(t *testing.T, distro, hookCwd string, payload map[string]any
 
 func deliverFromWSLAt(t *testing.T, distro, hookCwd string, at time.Time, payload map[string]any) {
 	t.Helper()
+	deliverFromWSLVia(t, "", distro, hookCwd, at, payload)
+}
+
+// deliverFromWSLVia delivers through one of the two hook files: "" is the
+// Windows user's, "repo" the repository's.
+func deliverFromWSLVia(t *testing.T, via, distro, hookCwd string, at time.Time, payload map[string]any) {
+	t.Helper()
+	if err := ProcessAgentEnvelope(envelopeFromWSL(t, via, distro, hookCwd, at, payload)); err != nil {
+		t.Fatalf("ProcessAgentEnvelope: %v", err)
+	}
+}
+
+func envelopeFromWSL(t *testing.T, via, distro, hookCwd string, at time.Time, payload map[string]any) spool.Envelope {
+	t.Helper()
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ProcessAgentEnvelope(spool.Envelope{
+	return spool.Envelope{
 		Agent: copilotAgentSlug, Cwd: hookCwd, ReceivedAt: at.UTC().Format(time.RFC3339Nano),
-		Payload: raw, WSLDistro: distro,
-	}); err != nil {
-		t.Fatalf("ProcessAgentEnvelope: %v", err)
+		Payload: raw, WSLDistro: distro, Via: via,
 	}
 }
 
@@ -367,13 +379,33 @@ func TestCopilotFromWindowsDeliveredTwiceIsStoredOnce(t *testing.T) {
 	}
 	start := time.Now()
 
-	// One tool call, two hooks: the same event, a moment apart, whether or
-	// not the editor stamped each delivery with its own time.
-	deliverFromWSLAt(t, "Ubuntu", "/", start, edit("jb-twice", 1765800005000, "1.5"))
-	deliverFromWSLAt(t, "Ubuntu", "/", start.Add(300*time.Millisecond), edit("jb-twice", 1765800005000, "1.5"))
-	deliverFromWSLAt(t, "Ubuntu", "/", start.Add(600*time.Millisecond), edit("jb-twice", 1765800005300, "1.5"))
+	// One tool call, two hook files: the same event, a moment apart, whether
+	// or not the editor stamped each delivery with its own time.
+	deliverFromWSLVia(t, "", "Ubuntu", "/", start, edit("jb-twice", 1765800005000, "1.5"))
+	deliverFromWSLVia(t, "repo", "Ubuntu", "/", start.Add(300*time.Millisecond), edit("jb-twice", 1765800005000, "1.5"))
+	deliverFromWSLVia(t, "repo", "Ubuntu", "/", start.Add(600*time.Millisecond), edit("jb-twice", 1765800005300, "1.5"))
 	if n := count("jb-twice"); n != 1 {
 		t.Errorf("one tool call delivered three times stored %d events, want 1", n)
+	}
+
+	// Two calls that look alike, each through both files. An editor that
+	// sends no call id gives nothing else to tell them apart by, and both
+	// are events: only the other file's delivery of each is dropped.
+	for i, via := range []string{"", "repo", "", "repo"} {
+		at := start.Add(time.Duration(i) * 300 * time.Millisecond)
+		deliverFromWSLVia(t, via, "Ubuntu", "/", at, edit("jb-alike", 1765800005000+int64(i), "1.6"))
+	}
+	if n := count("jb-alike"); n != 2 {
+		t.Errorf("two like calls through two hook files stored %d events, want 2", n)
+	}
+	// With one hook file there is no second delivery at all, so nothing is
+	// ever dropped.
+	for i := 0; i < 2; i++ {
+		at := start.Add(time.Duration(i) * 300 * time.Millisecond)
+		deliverFromWSLVia(t, "repo", "Ubuntu", "/", at, edit("jb-one-file", 1765800005000+int64(i), "1.6"))
+	}
+	if n := count("jb-one-file"); n != 2 {
+		t.Errorf("two like calls through one hook file stored %d events, want 2", n)
 	}
 
 	// A different edit right after it is its own event.
@@ -399,6 +431,80 @@ func TestCopilotFromWindowsDeliveredTwiceIsStoredOnce(t *testing.T) {
 	deliverFromWSLAt(t, "Ubuntu", repo, start.Add(300*time.Millisecond), linux)
 	if n := count("cli-twice"); n != 2 {
 		t.Errorf("events from inside the distribution: %d, want both kept", n)
+	}
+}
+
+// A write that fails leaves the envelope in the spool, and the worker hands it
+// over again. It has to be stored then: taking it for a repeat of itself
+// would lose the edit.
+func TestCopilotFromWindowsIsStoredWhenTheWriteIsRetried(t *testing.T) {
+	insideWSLOnly(t)
+	home := isolateIngest(t)
+	repo, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo = filepath.Join(repo, "repo-retry")
+	initRepo(t, repo)
+	target := filepath.Join(repo, "a.txt")
+	writeFile(t, target, "one\ntwo\n")
+	db := openDB(t)
+	count := func(session string) int {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE session_id = ? AND event_type = 'PostToolUse'`, session).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	start := time.Now()
+
+	for _, order := range []struct {
+		session string
+		// otherFirst has the other hook file's delivery arrive before the
+		// retry, not after it.
+		otherFirst bool
+	}{{"jb-retry", false}, {"jb-retry-other-first", true}} {
+		payload := map[string]any{
+			"sessionId": order.session,
+			"timestamp": 1765800005000,
+			"cwd":       asWindowsSees("Ubuntu", repo),
+			"toolName":  "replace_string_in_file",
+			"toolArgs":  map[string]any{"filePath": asWindowsSees("Ubuntu", target), "oldString": "one\n", "newString": "one\n1.5\n"},
+			"toolResult": map[string]any{
+				"resultType": "success",
+			},
+		}
+		first := envelopeFromWSL(t, "", "Ubuntu", "/", start, payload)
+		other := envelopeFromWSL(t, "repo", "Ubuntu", "/", start.Add(300*time.Millisecond), payload)
+
+		if _, err := db.Exec(`CREATE TRIGGER refuse_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'refused for the test'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if err := ProcessAgentEnvelope(first); err == nil {
+			t.Fatal("the write was meant to fail")
+		}
+		if _, err := db.Exec(`DROP TRIGGER refuse_events`); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(order.session); n != 0 {
+			t.Fatalf("%s: %d events after a refused write, want none", order.session, n)
+		}
+
+		rest := []spool.Envelope{first, other}
+		if order.otherFirst {
+			rest = []spool.Envelope{other, first}
+		}
+		for i, env := range rest {
+			if err := ProcessAgentEnvelope(env); err != nil {
+				t.Fatalf("%s: %v", order.session, err)
+			}
+			// Whichever of the two comes first is stored: a delivery whose
+			// write failed is not one the other can be a repeat of.
+			if n := count(order.session); n != 1 {
+				t.Errorf("%s: %d events after delivery %d of 2, want 1", order.session, n, i+1)
+			}
+		}
 	}
 }
 

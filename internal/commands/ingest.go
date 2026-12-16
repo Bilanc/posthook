@@ -24,6 +24,7 @@ func newIngestCmd() *cobra.Command {
 		kind     string
 		repoRoot string
 		sha      string
+		via      string
 	)
 	cmd := &cobra.Command{
 		Use:   "ingest",
@@ -41,7 +42,7 @@ func newIngestCmd() *cobra.Command {
 			case agent != "":
 				// Watchdog: never let a hook outlive a few seconds.
 				time.AfterFunc(ingestWatchdog, func() { os.Exit(0) })
-				if err := ingest.SpoolAgentEvent(agent); err != nil {
+				if err := ingest.SpoolAgentEventVia(agent, via); err != nil {
 					return err
 				}
 				// Kick the background worker so the spooled event gets drained
@@ -58,5 +59,6 @@ func newIngestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&kind, "kind", "", "Ingest kind (git-commit)")
 	cmd.Flags().StringVar(&repoRoot, "repo-root", "", "Repo root for git-commit ingest")
 	cmd.Flags().StringVar(&sha, "sha", "", "Commit SHA for git-commit ingest")
+	cmd.Flags().StringVar(&via, "via", "", "Which hook file the event came through (written by posthook wsl-hooks --repo)")
 	return cmd
 }

@@ -45,6 +45,10 @@ type Envelope struct {
 	// that variable, and it is what tells a path under
 	// \\wsl.localhost\<distro>\ that is ours from one that is not.
 	WSLDistro string `json:"wsl_distro,omitempty"`
+	// Via names the hook file the event came through, when the hook's command
+	// says (`posthook ingest --via`): "repo" for a repository's
+	// .github/hooks, empty for every other hook.
+	Via string `json:"via,omitempty"`
 }
 
 // Dir is the spool directory (~/.posthook/spool).

@@ -144,21 +144,38 @@ func mapPatchPaths(patch string, fix func(string) string) string {
 // apart by the time one hook takes to run.
 const forwardedRepeatWindow = 5 * time.Second
 
+// forwardedDelivery is one stored event that was forwarded from Windows: when
+// its hook ran, and which hook file it came through.
+type forwardedDelivery struct {
+	at  time.Time
+	via string
+}
+
 // forwardedSeen remembers the forwarded events of the last few seconds. The
 // worker is one process that takes events in order, so memory is enough.
 var forwardedSeen = struct {
 	sync.Mutex
-	at map[[sha256.Size]byte]time.Time
-}{at: map[[sha256.Size]byte]time.Time{}}
+	by map[[sha256.Size]byte]forwardedDelivery
+}{by: map[[sha256.Size]byte]forwardedDelivery{}}
 
-// isForwardedRepeat reports whether this event, forwarded from Windows, is a
-// second delivery of one just taken. The forwarding hook can be installed in
+// forwardedRepeat reports whether this event, forwarded from Windows, is a
+// second delivery of one just stored. The forwarding hook can be installed in
 // two places (the Windows user's hook directory and a repository's
 // .github/hooks) because editors differ in which they read; one that reads
 // both runs both for every tool call. The two payloads are the same event, so
 // they are compared without their timestamp, which an editor may stamp per
 // hook.
-func isForwardedRepeat(payload map[string]any, receivedAt string) bool {
+//
+// Only a delivery through the other hook file counts. Each file's command
+// says which it is (the envelope's Via), and two deliveries through the same
+// file are two tool calls that happen to look alike, a file read twice, say,
+// by an editor that sends no call id: both are kept. So is an envelope the
+// spool hands over again after a failed write.
+//
+// When the event is not a repeat the caller runs stored once it is in the
+// database. Remembering it any earlier would let a failed write, followed by
+// the other file's delivery, leave neither of the two stored.
+func forwardedRepeat(payload map[string]any, receivedAt, via string) (repeat bool, stored func()) {
 	keyed := make(map[string]any, len(payload))
 	for k, v := range payload {
 		if k != "timestamp" {
@@ -167,28 +184,33 @@ func isForwardedRepeat(payload map[string]any, receivedAt string) bool {
 	}
 	data, err := json.Marshal(keyed) // map keys are written in sorted order
 	if err != nil {
-		return false
+		return false, func() {}
 	}
 	key := sha256.Sum256(data)
 	at, err := time.Parse(time.RFC3339Nano, receivedAt)
 	if err != nil {
 		at = time.Now()
 	}
+	within := func(seen time.Time) bool {
+		d := at.Sub(seen)
+		return d <= forwardedRepeatWindow && d >= -forwardedRepeatWindow
+	}
 
 	forwardedSeen.Lock()
 	defer forwardedSeen.Unlock()
-	if len(forwardedSeen.at) > 256 {
-		for k, seen := range forwardedSeen.at {
-			if d := at.Sub(seen); d > forwardedRepeatWindow || d < -forwardedRepeatWindow {
-				delete(forwardedSeen.at, k)
+	if seen, ok := forwardedSeen.by[key]; ok && seen.via != via && within(seen.at) {
+		return true, nil
+	}
+	return false, func() {
+		forwardedSeen.Lock()
+		defer forwardedSeen.Unlock()
+		if len(forwardedSeen.by) > 256 {
+			for k, seen := range forwardedSeen.by {
+				if !within(seen.at) {
+					delete(forwardedSeen.by, k)
+				}
 			}
 		}
+		forwardedSeen.by[key] = forwardedDelivery{at: at, via: via}
 	}
-	if seen, ok := forwardedSeen.at[key]; ok {
-		if d := at.Sub(seen); d <= forwardedRepeatWindow && d >= -forwardedRepeatWindow {
-			return true
-		}
-	}
-	forwardedSeen.at[key] = at
-	return false
 }

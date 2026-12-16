@@ -59,6 +59,15 @@ var devinEditTools = map[string]string{
 // so the hook stays fast and can't pile up under tool-call bursts — the worker
 // drains the spool and does the real ingest via ProcessAgentEnvelope.
 func SpoolAgentEvent(agentSlug string) error {
+	return SpoolAgentEventVia(agentSlug, "")
+}
+
+// SpoolAgentEventVia is SpoolAgentEvent for a hook whose command says which
+// hook file it was written into (`posthook ingest --via`). Only the hook
+// forwarded from Windows into WSL does: it can be installed in two files, and
+// the worker tells one tool call delivered through both from two calls that
+// look alike by that name.
+func SpoolAgentEventVia(agentSlug, via string) error {
 	raw, err := readStdin()
 	if err != nil {
 		return err
@@ -69,6 +78,7 @@ func SpoolAgentEvent(agentSlug string) error {
 		Cwd:        cwd,
 		ReceivedAt: time.Now().UTC().Format(time.RFC3339Nano),
 		Payload:    raw,
+		Via:        via,
 	}
 	if runtime.GOOS == "linux" {
 		env.WSLDistro = os.Getenv("WSL_DISTRO_NAME")
@@ -127,6 +137,9 @@ func ProcessAgentEnvelope(env spool.Envelope) error {
 		logx.Debugf("ingest --agent %s: dropping copilot-compat duplicate event", agentSlug)
 		return nil
 	}
+	// forwardedStored is run once an event forwarded from Windows is in the
+	// database, so that its other delivery is recognised (wsl.go).
+	var forwardedStored func()
 	// Copilot's payload is stored in its normalized form: metrics, the
 	// dashboard and the backfills read tool_name / tool_input straight from
 	// events.payload and only know the canonical shapes (Edit/Write/MultiEdit
@@ -138,10 +151,12 @@ func ProcessAgentEnvelope(env spool.Envelope) error {
 		// WSL distribution, names files the Windows way (wsl.go).
 		if wslEnv, ok := wslEnvFor(env); ok && translateWindowsPaths(payload, wslEnv) {
 			logx.Debugf("ingest --agent %s: translated Windows paths (cwd %v)", agentSlug, payload[windowsCwdKey])
-			if isForwardedRepeat(payload, env.ReceivedAt) {
+			repeat, stored := forwardedRepeat(payload, env.ReceivedAt, env.Via)
+			if repeat {
 				logx.Debugf("ingest --agent %s: dropping the second delivery of a forwarded event", agentSlug)
 				return nil
 			}
+			forwardedStored = stored
 		}
 		if normalized, err := json.Marshal(payload); err == nil {
 			raw = normalized
@@ -333,6 +348,9 @@ func ProcessAgentEnvelope(env spool.Envelope) error {
 		capture.generatedArg(), capture.reworkedArg(), capture.fileLinesArg(db, finalFilePath, repoRoot, repoID))
 	if err != nil {
 		return err
+	}
+	if forwardedStored != nil {
+		forwardedStored()
 	}
 	logx.Debugf("ingested %s event %s (session=%s, payload %d bytes, dropped %d)", agentSlug, eventType, sessionID, len(stored), droppedBytes)
 

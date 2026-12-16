@@ -88,8 +88,9 @@ func captureHook(env spool.Envelope) {
 		Agent      string `json:"agent"`
 		Cwd        string `json:"cwd"`
 		WSLDistro  string `json:"wsl_distro,omitempty"`
+		Via        string `json:"via,omitempty"`
 		Payload    string `json:"payload"`
-	}{env.ReceivedAt, env.Agent, env.Cwd, env.WSLDistro, string(env.Payload)})
+	}{env.ReceivedAt, env.Agent, env.Cwd, env.WSLDistro, env.Via, string(env.Payload)})
 	if err != nil {
 		return
 	}
