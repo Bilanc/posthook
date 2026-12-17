@@ -5,6 +5,7 @@
 package commands
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/bilanc/posthook/internal/logx"
 	"github.com/bilanc/posthook/internal/notes"
 	"github.com/bilanc/posthook/internal/store"
+	"github.com/bilanc/posthook/internal/wslpath"
 
 	"github.com/spf13/cobra"
 )
@@ -73,11 +75,19 @@ func runInit(binFlag string) error {
 	for _, r := range results {
 		logx.Infof("  %s", r.Message)
 	}
+	// Inside WSL an editor on Windows can be working in this distribution's
+	// projects; its Copilot agent runs over there and needs a hook of its own
+	// that forwards here (wslhooks.go).
+	if wslEnv, ok := wslpath.Detect(); ok {
+		logx.Infof("  %s", wslBridgeInitLine(wslEnv, binaryPath))
+	}
 	logx.Info("")
 
 	// Git shadow — primary mechanism for commit capture across all repos.
 	logx.Info("Git shadow:")
-	if err := runInstallShadow(); err != nil {
+	if err := runInstallShadow(); errors.Is(err, errShadowOnWindows) {
+		logx.Infof("  %v", err)
+	} else if err != nil {
 		logx.Warnf("shadow install failed: %v", err)
 		logx.Warn("Falling back to per-repo hooks only. Use `posthook track <path>` for each repo, or fix the shadow and re-run `posthook install-shadow`.")
 	}

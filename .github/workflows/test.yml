@@ -1,0 +1,65 @@
+name: test
+
+# Builds, vets and tests the Go module on Windows for every push to main and
+# every pull request. macOS and Linux can join as more jobs here. The job is
+# meant to stay green: it tests only what already works on Windows, and runs
+# the rest without failing on it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Same opt-in as release.yml: run the action wrappers on Node 24.
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # Check files out byte for byte, as on macOS and Linux, rather than with
+      # the runner's default CRLF conversion.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # Only the packages whose tests already pass on Windows. The others
+      # still assume a POSIX machine: they isolate by setting HOME, which
+      # Windows ignores in favour of USERPROFILE, or they run /bin/sh scripts
+      # or a test binary built without .exe. Add each package here once its
+      # tests are made portable.
+      - name: Test (portable packages)
+        run: go test -timeout 15m ./internal/lineranges/... ./internal/store/... ./internal/transcript/...
+
+      # How hook commands are written and recognised on Windows. The rest of
+      # the installers package still writes into HOME.
+      - name: Test (hook commands)
+        run: go test -run "TestPosthookCommand|TestPowerShellCommand|TestIsPosthookCommand|TestHookScript" ./internal/installers/
+
+      # How the uninstall and identity prompts read answers. The rest of
+      # the commands package still writes into HOME.
+      - name: Test (terminal prompts)
+        run: go test -run "TestConfirm|TestPromptIdentity" ./internal/commands/
+
+      # The whole suite, to see what still fails on Windows. It does not
+      # fail the job; drop continue-on-error once the steps above cover
+      # every package.
+      - name: Test (everything, informational)
+        continue-on-error: true
+        run: go test -timeout 30m ./...

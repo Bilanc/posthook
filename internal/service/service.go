@@ -7,6 +7,7 @@
 //
 //   - macOS: a launchd user agent at ~/Library/LaunchAgents/<label>.plist
 //   - Linux: a systemd --user unit at ~/.config/systemd/user/<unit>
+//   - Windows: not supported yet; Install and Uninstall say so
 //
 // install.sh calls Install when a team install key is present. Everything is
 // idempotent — re-running Install reloads the unit in place.
@@ -28,6 +29,10 @@ import (
 
 // ErrNotInstalled is returned by Restart when no daemon unit exists.
 var ErrNotInstalled = errors.New("no background sync daemon is installed")
+
+// errWindows is what Install and Uninstall return on Windows, which has
+// neither launchd nor systemd.
+var errWindows = errors.New("the background sync service is not supported on Windows yet — run `posthook sync --loop` yourself")
 
 const (
 	// launchdLabel is the launchd job label (reverse-DNS, per convention) and
@@ -61,6 +66,8 @@ func Install() error {
 		return installLaunchd()
 	case "linux":
 		return installSystemd()
+	case "windows":
+		return errWindows
 	default:
 		return fmt.Errorf(
 			"background sync isn't auto-managed on %s yet — run `posthook sync --loop` yourself (e.g. a cron @reboot job or your init system)",
@@ -100,6 +107,8 @@ func Uninstall() error {
 		return uninstallLaunchd()
 	case "linux":
 		return uninstallSystemd()
+	case "windows":
+		return errWindows
 	default:
 		return nil
 	}

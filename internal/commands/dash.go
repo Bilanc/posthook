@@ -8,9 +8,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/bilanc/posthook/internal/detach"
 	"github.com/bilanc/posthook/internal/logx"
 	"github.com/bilanc/posthook/internal/paths"
 
@@ -235,7 +235,7 @@ func startDashDaemon(node string, cfg dashConfig) error {
 	cmd.Stderr = logFile
 	cmd.Stdin = nil
 	// Detach into its own session so it survives the parent shell.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detach.Set(cmd)
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("starting dashboard server: %w", err)

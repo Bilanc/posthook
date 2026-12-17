@@ -2,7 +2,9 @@ package paths
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
@@ -16,12 +18,31 @@ const (
 	NotesRef = "refs/notes/posthook"
 )
 
+// ingestCommand matches posthook's ingest command however the binary path
+// was written: bare or quoted, with or without .exe, and inside a JSON or TOML
+// string, where the closing quote is escaped.
+var ingestCommand = regexp.MustCompile(`(?i)posthook(?:\.exe)?(?:\\?["'])?\s+ingest\b`)
+
+// MentionsIngestCommand reports whether s holds posthook's ingest command, a
+// hook command line or the text of a config file that carries one.
+// PosthookMarker alone misses a quoted path and posthook.exe on Windows.
+func MentionsIngestCommand(s string) bool {
+	return ingestCommand.MatchString(s)
+}
+
+// Home is the user's home directory. A hook can be started with next to no
+// environment (an editor on Windows forwarding into WSL through wsl.exe -e,
+// which runs no login shell), so when HOME is not set the account's own
+// record is asked: without it every path below would be relative to wherever
+// the hook happened to start.
 func Home() string {
-	h, err := os.UserHomeDir()
-	if err != nil {
-		return ""
+	if h, err := os.UserHomeDir(); err == nil {
+		return h
 	}
-	return h
+	if u, err := user.Current(); err == nil {
+		return u.HomeDir
+	}
+	return ""
 }
 
 func PosthookDir() string        { return filepath.Join(Home(), ".posthook") }

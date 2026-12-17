@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -155,7 +156,7 @@ func runIdentitySetup() error {
 
 	detEmail, detName := globalGitIdentity()
 
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	tty, err := openTerminal()
 	if err != nil {
 		// Non-interactive and no env override. Don't persist the unconfirmed git
 		// email — sessions still fall back to it at ingest time — just say how
@@ -175,9 +176,11 @@ func runIdentitySetup() error {
 	return persistIdentity(disk, email, name)
 }
 
-// promptIdentity runs the confirm-or-type flow on the controlling terminal.
-// Returns ("", "") if the user can't produce a valid email in a few tries.
-func promptIdentity(tty *os.File, detEmail, detName string) (string, string) {
+// promptIdentity runs the confirm-or-type flow on the terminal (the console
+// on Windows). Returns ("", "") if the user can't produce a valid email in a
+// few tries, or ends the input at any question (Ctrl-D, or Ctrl-Z then Enter
+// on Windows), so nothing unconfirmed is saved.
+func promptIdentity(tty io.ReadWriter, detEmail, detName string) (string, string) {
 	r := bufio.NewReader(tty)
 
 	email := ""
@@ -190,7 +193,10 @@ func promptIdentity(tty *os.File, detEmail, detName string) (string, string) {
 			}
 			fmt.Fprintf(tty, "Detected git identity: %s\n", who)
 			fmt.Fprintf(tty, "Use this as your work email? [Y/n, or type a different email]: ")
-			line := readLine(r)
+			line, ok := readAnswer(r)
+			if !ok {
+				return "", ""
+			}
 			switch {
 			case line == "" || strings.EqualFold(line, "y") || strings.EqualFold(line, "yes"):
 				candidate = detEmail
@@ -198,11 +204,16 @@ func promptIdentity(tty *os.File, detEmail, detName string) (string, string) {
 				candidate = line
 			default:
 				fmt.Fprintf(tty, "Work email: ")
-				candidate = readLine(r)
+				if candidate, ok = readAnswer(r); !ok {
+					return "", ""
+				}
 			}
 		} else {
 			fmt.Fprintf(tty, "Work email: ")
-			candidate = readLine(r)
+			var ok bool
+			if candidate, ok = readAnswer(r); !ok {
+				return "", ""
+			}
 		}
 
 		if !looksLikeEmail(candidate) {
@@ -221,7 +232,11 @@ func promptIdentity(tty *os.File, detEmail, detName string) (string, string) {
 	} else {
 		fmt.Fprintf(tty, "Your name: ")
 	}
-	if line := readLine(r); line != "" {
+	line, ok := readAnswer(r)
+	if !ok {
+		return "", ""
+	}
+	if line != "" {
 		name = line
 	}
 	return email, name
@@ -296,4 +311,16 @@ func detectGitHubLogin() string {
 func readLine(r *bufio.Reader) string {
 	line, _ := r.ReadString('\n')
 	return strings.TrimSpace(line)
+}
+
+// readAnswer reads one line typed at a prompt. ok is false when the input
+// ended or failed before the line was finished: the user backing out with
+// Ctrl-D (Ctrl-Z then Enter on Windows), which must not count as pressing
+// Enter to accept a default.
+func readAnswer(r *bufio.Reader) (answer string, ok bool) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(line), true
 }

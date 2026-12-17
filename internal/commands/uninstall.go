@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -163,13 +164,18 @@ func gatherUninstallPlan(keepData bool) uninstallPlan {
 		{name: "GitHub Copilot", path: paths.CopilotHooksPath(), uninstall: installers.UninstallCopilotHooks},
 		{name: "Pi", path: paths.PiExtensionPath(), uninstall: installers.UninstallPiExtension, installed: installers.PiExtensionInstalled},
 	} {
-		installed := fileContains(a.path, paths.PosthookMarker)
+		installed := fileMentionsIngest(a.path)
 		if a.installed != nil {
 			installed = a.installed()
 		}
 		if installed {
 			p.agents = append(p.agents, a)
 		}
+	}
+	// Inside WSL posthook may also have a hook on the Windows side
+	// (wslhooks.go).
+	if a, ok := wslBridgeTrace(); ok {
+		p.agents = append(p.agents, a)
 	}
 
 	p.shadow = CheckShadowHealth()
@@ -393,6 +399,9 @@ func (p uninstallPlan) execute() error {
 		hooks, refspecs, refs := sweepRepos(repos)
 		step("swept %d repo(s): removed %d post-commit hook(s), %d notes refspec(s), %d local notes ref(s)",
 			len(repos), hooks, refspecs, refs)
+		if n := sweepCopilotRepoHooks(repos); n > 0 {
+			step("removed posthook's Copilot hook file from %d repo(s)", n)
+		}
 	}
 	if p.shadow.SymlinkExists {
 		removed, shadowPath, err := removeShadow(resolvePosthookBinaryPath())
@@ -626,26 +635,34 @@ func removeAllExcept(dir string, keep map[string]bool) error {
 	return nil
 }
 
-// confirmOnTTY asks a yes/no question on the controlling terminal, so it
-// works even when stdin is a pipe. Without a terminal it errors rather than
-// guessing — the caller should be re-run with --yes.
+// confirmOnTTY asks a yes/no question on the terminal (the console on
+// Windows), so it works even when stdin is a pipe. Without a terminal it
+// errors rather than guessing — the caller should be re-run with --yes.
 func confirmOnTTY(prompt string) (bool, error) {
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	tty, err := openTerminal()
 	if err != nil {
 		return false, errors.New("no terminal to confirm on — re-run with --yes to skip the prompt, or --dry-run to only list")
 	}
 	defer tty.Close()
-	fmt.Fprint(tty, prompt)
-	answer := strings.ToLower(readLine(bufio.NewReader(tty)))
-	return answer == "y" || answer == "yes", nil
+	return confirm(tty, prompt), nil
 }
 
-func fileContains(path, needle string) bool {
+// confirm writes prompt to rw and reports whether the line read back is y or
+// yes, in any case. Anything else, an empty line or no line at all is no.
+func confirm(rw io.ReadWriter, prompt string) bool {
+	fmt.Fprint(rw, prompt)
+	answer := strings.ToLower(readLine(bufio.NewReader(rw)))
+	return answer == "y" || answer == "yes"
+}
+
+// fileMentionsIngest reports whether the file at path carries posthook's
+// ingest command.
+func fileMentionsIngest(path string) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false
 	}
-	return strings.Contains(string(data), needle)
+	return paths.MentionsIngestCommand(string(data))
 }
 
 // dirSize sums the regular files under dir. Best-effort: unreadable entries

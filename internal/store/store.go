@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/bilanc/posthook/internal/paths"
@@ -94,7 +96,7 @@ func openReadOnly(path string) (*DB, error) {
 	q.Set("mode", "ro")
 	q.Add("_pragma", "query_only(1)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}).String()
+	dsn := (&url.URL{Scheme: "file", Path: uriPath(path), RawQuery: q.Encode()}).String()
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite read-only: %w", err)
@@ -105,6 +107,18 @@ func openReadOnly(path string) (*DB, error) {
 		return nil, fmt.Errorf("open sqlite read-only: %w", err)
 	}
 	return &DB{DB: sqlDB}, nil
+}
+
+// uriPath is path as the path part of a file: URI. On Windows SQLite wants
+// file:///C:/dir/posthook.db: forward slashes, and a slash before the drive
+// letter, without which the drive and everything after it are read as the
+// URI's host. Elsewhere the path is already in that form.
+func uriPath(path string) string {
+	p := filepath.ToSlash(path)
+	if filepath.VolumeName(path) != "" && !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p
 }
 
 // migrate brings an out-of-date database up to the current schemaVersion: it

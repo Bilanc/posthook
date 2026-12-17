@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bilanc/posthook/internal/detach"
 	"github.com/bilanc/posthook/internal/gitx"
 	"github.com/bilanc/posthook/internal/ingest"
 	"github.com/bilanc/posthook/internal/logx"
@@ -228,7 +229,7 @@ func kickWorker() {
 		return
 	}
 	cmd := exec.Command(exe, "worker")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detach.Set(cmd)
 	if err := cmd.Start(); err != nil {
 		return
 	}

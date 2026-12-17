@@ -49,7 +49,7 @@ func InstallCodexHooks(binaryPath string) (Result, error) {
 		config = map[string]any{}
 	}
 	beforeJSON, _ := json.Marshal(config)
-	desiredCmd := PosthookCommandFor(binaryPath, codexAgentSlug)
+	desiredCmd := powerShellAgentCommand(binaryPath, codexAgentSlug)
 
 	// features.hooks = true, drop legacy codex_hooks flag.
 	features := getOrMakeMap(config, "features")
