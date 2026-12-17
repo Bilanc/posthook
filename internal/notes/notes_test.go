@@ -10,6 +10,32 @@ import (
 	"github.com/bilanc/posthook/internal/paths"
 )
 
+// isolateGit gives the test a global git config of its own, with an identity
+// in it. The git helper below passes an identity to its own calls, but the
+// code under test starts git with the process environment (gitx.BypassEnv),
+// and `git notes merge` has to make a commit whenever the two sides have
+// diverged. On a machine whose git has no identity that merge fails, Push
+// drops the error, and the only thing a test sees is a rejected
+// non-fast-forward push.
+//
+// The config is a file in a directory of the test's own, so a test that
+// writes with `git config --global` cannot reach the caller's config or the
+// tests that run after it. HOME and XDG_CONFIG_HOME point at that directory
+// too, for a git too old to read GIT_CONFIG_GLOBAL (before 2.32). A test
+// about a machine with no identity points GIT_CONFIG_GLOBAL at an empty file
+// after setup.
+func isolateGit(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	global := filepath.Join(home, ".gitconfig")
+	if err := os.WriteFile(global, []byte("[user]\n\tname = t\n\temail = t@x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("GIT_CONFIG_GLOBAL", global)
+}
+
 // git runs real git in dir and fails the test on error.
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
@@ -30,6 +56,7 @@ func git(t *testing.T, dir string, args ...string) string {
 // setup returns a bare remote and two clones of it, with one commit on main.
 func setup(t *testing.T) (remote, a, b string) {
 	t.Helper()
+	isolateGit(t)
 	root := t.TempDir()
 	remote = filepath.Join(root, "remote.git")
 	a = filepath.Join(root, "a")
@@ -54,6 +81,29 @@ func showNote(t *testing.T, dir, rev string) string {
 	cmd.Env = append(os.Environ(), "POSTHOOK_BYPASS=1")
 	out, _ := cmd.Output()
 	return strings.TrimSpace(string(out))
+}
+
+// What isolateGit is for, checked against a caller whose git has no identity
+// and whose global config the tests must stay out of. Without this test the
+// isolation is only exercised on a machine that happens to be set up that
+// way.
+func TestSetupGivesGitAnIdentityAndItsOwnGlobalConfig(t *testing.T) {
+	const noIdentity = "[user]\n\tuseConfigOnly = true\n"
+	callers := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(callers, []byte(noIdentity), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", callers)
+
+	_, a, _ := setup(t)
+	// runLocal is how MergeTracking starts git: with the process environment.
+	if _, err := runLocal(a, "var", "GIT_COMMITTER_IDENT"); err != nil {
+		t.Fatalf("the git the code under test starts has no identity: %v", err)
+	}
+	git(t, a, "config", "--global", "--add", "remote.origin.fetch", exactRefspec)
+	if got, err := os.ReadFile(callers); err != nil || string(got) != noIdentity {
+		t.Fatalf("the caller's global config was written to: %q (%v)", got, err)
+	}
 }
 
 func TestPushThenFetchCarriesNotesToASecondClone(t *testing.T) {
@@ -217,6 +267,7 @@ func TestEnsureRefspecAddsTrackingFetchAndRemovesLegacy(t *testing.T) {
 }
 
 func TestEnsureRefspecIsNoopWithoutRemote(t *testing.T) {
+	isolateGit(t)
 	dir := t.TempDir()
 	git(t, dir, "init", "-q")
 	if EnsureRefspec(dir, "origin") {
@@ -292,9 +343,7 @@ func TestRepairRefspecReplacesBrokenRefspecsAndLeavesOthersAlone(t *testing.T) {
 // as repaired nor cause anything to be written.
 func TestRepairRefspecIgnoresRefspecsFromOtherConfigScopes(t *testing.T) {
 	_, a, _ := setup(t)
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	// --global writes to this test's own global config (see isolateGit).
 	git(t, a, "config", "--global", "--add", "remote.origin.fetch", exactRefspec)
 	if !containsLine(strings.Split(git(t, a, "config", "--get-all", "remote.origin.fetch"), "\n"), exactRefspec) {
 		t.Fatal("test setup: global refspec should be visible in effective config")
