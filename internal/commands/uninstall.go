@@ -172,6 +172,11 @@ func gatherUninstallPlan(keepData bool) uninstallPlan {
 			p.agents = append(p.agents, a)
 		}
 	}
+	// Inside WSL posthook may also have a hook on the Windows side
+	// (wslhooks.go).
+	if a, ok := wslBridgeTrace(); ok {
+		p.agents = append(p.agents, a)
+	}
 
 	p.shadow = CheckShadowHealth()
 	p.templateDir = installers.GlobalGitTemplateActive()
@@ -394,6 +399,9 @@ func (p uninstallPlan) execute() error {
 		hooks, refspecs, refs := sweepRepos(repos)
 		step("swept %d repo(s): removed %d post-commit hook(s), %d notes refspec(s), %d local notes ref(s)",
 			len(repos), hooks, refspecs, refs)
+		if n := sweepCopilotRepoHooks(repos); n > 0 {
+			step("removed posthook's Copilot hook file from %d repo(s)", n)
+		}
 	}
 	if p.shadow.SymlinkExists {
 		removed, shadowPath, err := removeShadow(resolvePosthookBinaryPath())
