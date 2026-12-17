@@ -158,7 +158,7 @@ From there it rolls up:
 
 This is what powers the "AI lines committed" and "AI code %" figures in `posthook metrics`, the per-line headers in `posthook blame`, and the breakdowns in the dashboard.
 
-**The git note and `posthook blame`.** The note on a commit (`refs/notes/posthook`) is written from the same record: per file, the runs of lines the commit is credited with, in the commit's own line numbers, each with its agent, model, session and time. So a teammate who has only the note sees the lines the agent wrote that are in the commit, and not a line you changed before committing. Such a note says `"v": 2`. A note from an earlier release (`"v": 1`) lists the ranges the edits were recorded at; it has the same shape and is read the same way, by a line's number in the commit that introduced it, so an older `posthook blame` reads the new notes unchanged and the new one reads the old. A commit that was matched by position in some file still gets a v1 note. `posthook blame` uses, in order: the file's authorship map for the lines it still holds (which also knows the lines in no commit yet, and the exact edit behind each line, for the prompt shown above it), the record of a commit made on this machine, the commit's note, and for commits older than all of these the line ranges of the edits before them.
+**The git note and `posthook blame`.** The note on a commit (`refs/notes/posthook`) is written from the same record: per file, the runs of lines the commit is credited with, in the commit's own line numbers, each with its agent, model, session and time. So a teammate who has only the note sees the lines the agent wrote that are in the commit, and not a line you changed before committing. Such a note says `"v": 2`. A note from an earlier release (`"v": 1`) lists the ranges the edits were recorded at; it has the same shape and is read the same way, by a line's number in the commit that introduced it, so an older `posthook blame` reads the new notes unchanged and the new one reads the old. A commit that was matched by position in some file still gets a v1 note. `posthook blame` uses, in order: the file's authorship map for the lines it still holds (which also knows the lines in no commit yet, and the exact edit behind each line, for the prompt shown above it), the record of a commit made on this machine, the commit's note, for a commit with no note the notes of the commits it carries (next paragraph), and for commits older than all of these the line ranges of the edits before them. A commit recorded on this machine can also hold lines of sessions this machine never saw (a teammate's commit that you cherry-picked); those lines are taken from the note, and the lines of your own sessions stay what the record says.
 
 **How generated lines are counted.** For every edit, posthook works out the lines the agent actually added or changed, not the size of the text the tool was handed:
 
@@ -169,6 +169,53 @@ This is what powers the "AI lines committed" and "AI code %" figures in `posthoo
 - A file outside any git repository, or one git ignores, counts for nothing: it can never reach a commit.
 
 The count is stored on the event (`events.lines_generated`), along with how many of the lines that edit removed were the same session's earlier work (`events.lines_reworked`). A removed line counts as rework only when it cannot have been someone else's: deleting a blank line the file had before the session wrote one of its own subtracts nothing. "Lines generated" everywhere is the first minus the second, so a session's total is the lines it has standing, not the churn it took to get there. An edit whose lines are not all in the one file its event names (an `apply_patch` across files, a shell command that writes a second file) also records each file's share of both numbers and the repository that file is in (`events.file_lines`), so per-file figures are exact and net of rework too. A session that works across several repositories is split by repository and path: `README.md` in two repositories is two files, in the dashboard as in the data. Events recorded before this was measured keep the older estimate.
+
+**Commits made on the git host.** A squash merge, a "rebase and merge" and a cherry-pick made in the web interface create their commits on the server. No machine recorded them, so they have no note, and `git blame` puts every line of the merged branch on them. `posthook blame` credits such a commit from the notes of the commits it carries. For each file the commit adds lines to, those are the commits with a note for that file that are no part of its history, were made before it, and whose change to the file it keeps: more than half of the lines they add to the file are lines it adds too. The newest of them is blamed as the branch had it, which says for every line which commit of the branch wrote it, and that commit's note says whether an agent did. The branch's copy of the file is then lined up with the new commit's, and a line the new commit adds takes the attribution of the line it lines up with. So a rebased or cherry-picked commit reads as its original does, at its new line numbers, and a squash commit reads as the branch did before the merge: the lines of every commit of the branch that are still there, also when the branch merged the target branch in along the way. A line that changed on the way (a conflict resolved while merging) lines up with nothing and is not credited. Blame only reads here. The new commit is not recorded, the commits of the branch keep their attribution in the database, and no note is written.
+
+This needs the original commits in the repository. The machine the branch was made on has them, and so does any clone that fetched the branch. A clone made after the branch was deleted has only their notes, and a note says which lines were the agent's, not what they were.
+
+**Putting it in git: `posthook notes carry`.** So that everyone reads the same thing, and keeps reading it after the branch is gone, a CI job can write the note of the new commit once. `posthook notes carry` fetches the notes, works out the note of each commit that has none the same way blame does, writes it to `refs/notes/posthook` and pushes the ref. The original commits of a deleted branch are fetched from the host by name: GitLab keeps them under `refs/merge-requests`, GitHub under `refs/pull`. It needs git and nothing else: no install, no database, no API key. It needs a full clone (in a shallow one the commit where history was cut looks as if it added every line, and is skipped) and credentials that may push `refs/notes/posthook`.
+
+```yaml
+# GitLab CI
+posthook-notes:
+  stage: .post
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  variables:
+    GIT_DEPTH: 0
+    POSTHOOK_VERSION: "<a release that has notes carry>"
+  script:
+    - curl -fsSL "https://github.com/Bilanc/posthook/releases/download/v${POSTHOOK_VERSION}/posthook_${POSTHOOK_VERSION}_linux_amd64.tar.gz" | tar -xz posthook
+    # A project access token with write_repository, kept as a masked variable.
+    - git remote set-url --push origin "https://oauth2:${POSTHOOK_NOTES_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+    - ./posthook notes carry --commits "${CI_COMMIT_BEFORE_SHA}..${CI_COMMIT_SHA}"
+```
+
+```yaml
+# GitHub Actions
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  posthook-notes:
+    runs-on: ubuntu-latest
+    env:
+      POSTHOOK_VERSION: "<a release that has notes carry>"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          curl -fsSL "https://github.com/Bilanc/posthook/releases/download/v${POSTHOOK_VERSION}/posthook_${POSTHOOK_VERSION}_linux_amd64.tar.gz" | tar -xz posthook
+          ./posthook notes carry --commits "${{ github.event.before }}..${{ github.sha }}"
+```
+
+Without `--commits` it looks at the newest 50 commits of `HEAD` and takes the ones that have no note, which also picks up a merge an earlier job missed. A commit that has a note is never touched, so a second run changes nothing, and a merge with no agent lines in it writes nothing. A note that a run wrote and did not get to the remote (the push was refused, or it ran with `--no-push`) is pushed by the next run in that clone. `--dry-run` shows what would be written and pushed and changes no ref, in the clone or on the remote: what it needs from the remote it downloads with no ref pointing at it, and it merges the notes in a temporary repository. `--no-push` writes locally only. `--no-fetch` does not contact the remote at all: it works from the notes and commits already in the clone, and pushes nothing. You can run it by hand in any clone as well.
+
+The note it writes is an ordinary note with one more field, `"carried"`, naming the commits it was made from. Everyone gets it with their next fetch or pull, and `posthook blame` reads it like any other note, also in a clone that never had the branch. Nothing is recorded in anyone's database: the commits of the branch keep their attribution, and the numbers the cloud shows do not move. Two machines can derive different notes for one commit if one of them had fewer of the originals. When their notes meet, a note recorded on the commit's own machine wins over a derived one, and of two derived notes the one that credits more lines wins (the one already on the remote, when they credit the same), so every clone ends up with the same note.
 
 ### How the git shadow works
 
@@ -185,6 +232,7 @@ Posthook records the path to the real git binary in `~/.posthook/git-path` at in
 - `posthook metrics` — AI metrics with breakdowns by agent, model, and repo: edit events, lines generated/replaced/committed, AI code %, working hours, distinct and max-concurrent sessions.
 - `posthook blame <file>` — per-line attribution with prompt headers.
 - `posthook notes push|fetch|status|configure [repo]` — move `refs/notes/posthook` to and from a remote by hand. The git shadow does this automatically on `push`, `fetch`, `pull` and `clone`; these exist for the fallback install, CI, and checking what is where. `POSTHOOK_NOTES_SYNC=0` turns the automatic transport off.
+- `posthook notes carry [repo]` — write the notes of commits made on the git host (a squash merge, a rebase merge, a cherry-pick) from the notes of the commits they hold, and push them. Meant as a CI step after a merge; see "Commits made on the git host" above. `--commits <range>` names the commits to look at (default: the newest 50 of `HEAD` without a note), `--dry-run` changes no ref, `--no-push` writes the notes without pushing them (the next run does), `--no-fetch` does not contact the remote at all.
 - `posthook inspect [--agent X] [--type Y] [--session Z] [--since ISO] [--limit N]` — raw event payloads.
 - `posthook dash` — open the local web dashboard. Starts the bundled server (reading `~/.posthook/posthook.db`) if it isn't running, waits for it, then opens your browser. `--no-open` starts it headless; `--stop` shuts it down; `--restart` stops and starts it (do this after upgrading posthook so it serves the new bundle). Binds `127.0.0.1:3847` by default.
 - `posthook sync` — flush local rows to a cloud endpoint (see [Team / cloud](#team--cloud)). `--loop` flushes continuously, `--status` shows pending counts and last-flush state, `--preview` prints the exact JSON the next flush would send without sending it, `--set-endpoint/--set-token/--set-enabled/--set-sync-mode` write `~/.posthook/config.json`. `--set-sync-mode metadata_only` keeps prompts, code and tool output on the machine (see [What team sync sends](#what-team-sync-sends)).
@@ -259,7 +307,7 @@ By default, everything stays in `~/.posthook/posthook.db` on your machine. No HT
 - Absolute file paths, plus a derived repo-relative path.
 - Commit metadata (author email, message subject, file paths) from your local git.
 
-**What's written to `refs/notes/posthook` and pushed to remotes:** the line numbers the commit is credited with, agent slug, session ID, model name, timestamp of the session's last edit of the file. **No prompt text. No code snippets. No fingerprints of lines.** To keep attribution on your own machine, turn the transport off:
+**What's written to `refs/notes/posthook` and pushed to remotes:** the line numbers the commit is credited with, agent slug, session ID, model name, timestamp of the session's last edit of the file. A note written by `posthook notes carry` also names the commits it was derived from. **No prompt text. No code snippets. No fingerprints of lines.** To keep attribution on your own machine, turn the transport off:
 
 ```bash
 export POSTHOOK_NOTES_SYNC=0   # shadow stops pushing/fetching refs/notes/posthook
@@ -321,6 +369,7 @@ internal/
   config/                        ~/.posthook/config.json (cloud-sync settings) + env overrides
   logx/                          POSTHOOK_DEBUG-gated stderr logger
   atomicfs/                      Atomic file write (temp + rename)
+  testenv/                       Throwaway home directory for a package's tests
   gitx/                          findRepoRoot, relPathInRepo, Canonicalize, BypassEnv
   lineranges/                    Pure line-range extractor for Edit/Write/MultiEdit/apply_patch
   transcript/                    Claude Code / Codex / Copilot / Pi transcript parser + prompt extraction
@@ -328,6 +377,8 @@ internal/
   sync/                          Cloud flush: per-row synced_at cursor, batched POST, sync_state
   service/                       launchd / systemd unit manager for the background sync daemon
   notes/                         refs/notes/posthook transport: tracking-ref fetch, merge, push
+  carry/                         Attribution of a commit made on the git host, derived from
+                                 the notes of the commits it holds (blame, `notes carry`)
   proxy/                         Git shadow: spawn real git, forward stdio/signals,
                                  intercept commit + clone for capture, push/fetch/pull for notes
   installers/                    Per-agent hook installers (idempotent merge/dedup)
@@ -358,6 +409,7 @@ install.sh                       Network installer: downloads the release binary
 - **Commits are matched against the file as posthook last saw it.** A line counts as the agent's when it is unchanged apart from whitespace. A formatter that joins or splits lines makes them count as changed, and so as yours, when it runs outside the agent (format-on-save, a pre-commit hook). A line you retype exactly as the agent wrote it cannot be told from the agent's. When a block is moved inside a file its lines are found again, but a blank line or a lone brace at its edge may not be.
 - **Files matched by position keep the older limits.** For a file with no authorship map (last edited by a release from before the map, or over 1 MB), lines that moved between the edit and the commit are missed, a line you rewrote at the same position still counts, and two branches in one checkout that touch the file share one timeline. A rewrite (an amend, a rebase, a squash) of a commit that was credited before the upgrade is matched the same way in every file that commit was credited in, including the lines edited since.
 - **A rewrite inherits only from commits it is recognised to carry.** When the working tree no longer holds the lines, a commit that keeps half or fewer of the lines its original added (a heavy amend, a rebase with large conflict resolutions) inherits nothing from it, and the original keeps what it has.
+- **A commit made on the git host is followed only where its originals are, until its note is written.** `posthook blame` credits a squash merge, a rebase merge or a cherry-pick from the commits it carries when the repository has them: on the machine the branch was made on, or in a clone that fetched the branch. Everywhere else it needs the note `posthook notes carry` writes, and that job needs the host to still have the original commits. In a file where the new commit keeps half or fewer of the lines of every commit that has a note for it, nothing is carried. Lines changed while merging (a conflict resolved on the host, an edit made in the squash) are not credited, and neither are the lines of a file that was renamed after the original commit, unless a later commit of the branch has a note for the file under its new name. A note `posthook notes carry` wrote is not worked out again later, so one made while some of the originals were missing stays as it is unless a fuller one is pushed.
 - **A rewrite made in another checkout is credited from the record of its original.** Edits added to it in the second checkout are not credited, and in a repository with no remote the two checkouts are not matched at all.
 - **A commit made and pushed entirely outside the shadow is not recorded** unless an agent turn ends in that repository between the commit and the push. See "Commits posthook did not see being made" above.
 - **`MultiEdit` with identical replacement strings** attributes both edits to the first match.
@@ -384,6 +436,8 @@ cd dash && npm ci && npm run build
 ## Contributing
 
 Issues and pull requests are welcome. The CLI has no runtime dependencies beyond a Go toolchain, so `go build ./...` and `go test ./...` are all you need to get going. Each `internal/` package is small and single-purpose — the line-range extractor, installers, and transcript parser are all pure and unit-tested, which is the easiest place to start.
+
+The tests are safe to run on a machine that has posthook installed. A posthook install gives every new git repository a hook that reports to `~/.posthook`, and a test that reached it would record its scratch repositories in your own database. So each package whose tests run git or read `~/.posthook` starts them from `testenv.Run` in a `TestMain` (see any `main_test.go`), which gives them a throwaway home directory. A new test package that does either needs the same.
 
 Things to avoid while developing:
 

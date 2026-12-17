@@ -157,6 +157,7 @@ func TestCommitCatchUp(t *testing.T) {
 	t.Run("the same lines added to another file do not make a commit a rewrite", func(t *testing.T) { testCatchUpSameLinesInAnotherFile(t, home) })
 	t.Run("an ancestor whose lines a commit adds again is not carried", func(t *testing.T) { testCatchUpRevertOfRevert(t, home) })
 	t.Run("a note whose ranges belong to a commit recorded later is removed", func(t *testing.T) { testCatchUpRemovesStaleNote(t, home) })
+	t.Run("a note derived from other commits is not removed", func(t *testing.T) { testCatchUpKeepsADerivedNote(t, home) })
 	t.Run("a push job records commits that are on the remote by the time it runs, and sends their notes", func(t *testing.T) { testCatchUpPushJob(t, home) })
 	t.Run("a force-pushed rebase retires the original it replaced on the remote", func(t *testing.T) { testCatchUpForcePush(t, home) })
 	t.Run("one repository is looked at once a minute on Stop", func(t *testing.T) { testCatchUpThrottle(t, home) })
@@ -878,6 +879,43 @@ func testCatchUpRemovesStaleNote(t *testing.T, home string) {
 	}
 	if hasNote(repo, second) {
 		t.Errorf("the later commit still has the note that claims the earlier commit's ranges")
+	}
+}
+
+// A commit this machine is credited nothing in can still have a note: one
+// `posthook notes carry` derived from a teammate's commit that it holds.
+// Attributing the commit again here must not take that note away.
+func testCatchUpKeepsADerivedNote(t *testing.T, home string) {
+	repo, _ := repoWithRemote(t, home, "derived")
+	agentWrites(t, "derived-1", repo, "d.txt", numbered(5, "d %d"))
+	first := commitAll(t, repo, "add d")
+	laterSecond()
+	writeFile(t, filepath.Join(repo, "d.txt"), numbered(5, "d %d")+"picked from a teammate\n")
+	second := commitAll(t, repo, "pick a line")
+	if err := GitCommit(repo, second); err != nil {
+		t.Fatal(err)
+	}
+	if hasNote(repo, second) {
+		t.Fatal("a commit that is credited nothing has a note")
+	}
+	derived := `{"v":2,"commit":"` + second + `","files":{"d.txt":[{"lines":"6","agent":"claude-code","session":"a-teammates","ts":"2026-11-01T10:00:00Z"}]},"carried":["` + strings.Repeat("ab", 20) + `"]}`
+	cmd := exec.Command("git", "notes", "--ref="+paths.NotesRef, "add", "-f", "-F", "-", second)
+	cmd.Dir = repo
+	cmd.Stdin = strings.NewReader(derived)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git notes add: %v: %s", err, out)
+	}
+
+	// The sweep records the first commit and attributes the second again,
+	// to nothing, as before.
+	sweep(t, repo)
+	db := openDB(t)
+	wantCommit(t, db, "the commit with the agent's lines", first, 5)
+	wantCommit(t, db, "the commit after it", second, 0)
+	show := exec.Command("git", "notes", "--ref="+paths.NotesRef, "show", second)
+	show.Dir = repo
+	if out, _ := show.Output(); strings.TrimSpace(string(out)) != derived {
+		t.Errorf("the derived note of a commit credited nothing here reads %q", out)
 	}
 }
 

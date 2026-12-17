@@ -29,12 +29,16 @@ what is there.
   posthook notes fetch  [repo]   fetch the remote's notes and merge them locally
   posthook notes status [repo]   how many commits carry notes, locally and on the remote
   posthook notes configure [repo]  add the fetch refspec so plain git fetch carries notes
+  posthook notes carry  [repo]   write notes for commits made on the git host (squash,
+                                 rebase, cherry-pick) from the notes of the commits they
+                                 hold, and push them: a CI step after a merge
 
 Set POSTHOOK_NOTES_SYNC=0 to turn automatic transport off entirely.`,
 	}
 	cmd.PersistentFlags().StringVar(&remote, "remote", "origin", "Remote to talk to")
 
 	cmd.AddCommand(
+		newNotesCarryCmd(&remote),
 		&cobra.Command{
 			Use:   "push [repo]",
 			Short: "Merge the remote's notes into ours, then push refs/notes/posthook",
