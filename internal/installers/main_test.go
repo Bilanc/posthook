@@ -25,9 +25,10 @@ func TestMain(m *testing.M) {
 // extension starts (`posthook ingest --agent pi`, with the event on standard
 // input) instead of running the tests. Its value says how:
 //
-//	save:<dir>  write the event to a file of its own in dir
-//	stuck       an ingest that never finishes: read nothing, stay up
-//	slow        an ingest that takes a moment, then reads the event
+//	save:<dir>    write the event to a file of its own in dir
+//	stuck:<file>  an ingest that never finishes: read nothing, and stay up
+//	              for as long as file is there (half a minute at most)
+//	slow          an ingest that takes a moment, then reads the event
 //
 // It is a program and not a shell script so that the same stand-in runs on
 // Windows, where Node cannot start a #!/bin/sh file.
@@ -51,8 +52,17 @@ func actAsPosthook(mode string) int {
 		if err := file.Close(); err != nil {
 			return 1
 		}
-	case mode == "stuck":
-		time.Sleep(30 * time.Second)
+	case strings.HasPrefix(mode, "stuck:"):
+		// The file is in the test's temporary directory, so this process is
+		// gone soon after the test is, and not still running when the test
+		// binary it was started from is to be deleted.
+		hold := strings.TrimPrefix(mode, "stuck:")
+		for i := 0; i < 300; i++ {
+			if _, err := os.Stat(hold); err != nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	case mode == "slow":
 		time.Sleep(300 * time.Millisecond)
 		_, _ = io.Copy(io.Discard, os.Stdin)

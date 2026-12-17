@@ -60,14 +60,27 @@ func runPiExtension(t *testing.T, node, bin, scenario string) time.Duration {
 	if err := os.MkdirAll(cwd, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The driver writes to a file and not to a pipe. With a pipe, waiting for
+	// the driver also waits for every process that still holds the pipe, and
+	// a stand-in posthook that outlives the driver could be one. What is
+	// timed is how long the driver itself stays up.
+	logPath := filepath.Join(dir, "driver.log")
+	log, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
 	cmd := exec.Command(node, "--disable-warning=ExperimentalWarning", filepath.Join(dir, "driver.mjs"))
 	cmd.Env = append(os.Environ(), "DRIVER_CWD="+cwd, "DRIVER_SCENARIO="+scenario)
+	cmd.Stdout, cmd.Stderr = log, log
 	start := time.Now()
-	out, err := cmd.CombinedOutput()
+	err = cmd.Run()
+	took := time.Since(start)
 	if err != nil {
+		out, _ := os.ReadFile(logPath)
 		t.Fatalf("driver: %v\n%s", err, out)
 	}
-	return time.Since(start)
+	return took
 }
 
 // fakePosthook is a stand-in binary that saves each event it is sent as its
@@ -136,7 +149,9 @@ func TestPiExtensionReportsFailedFileToolsThatChangedTheFile(t *testing.T) {
 // wait in session_shutdown.
 func TestPiExtensionDoesNotHoldPiOpen(t *testing.T) {
 	node := requireNodeTS(t)
-	took := runPiExtension(t, node, standIn(t, "stuck"), `
+	hold := filepath.Join(t.TempDir(), "hold")
+	mustWrite(t, hold, "")
+	took := runPiExtension(t, node, standIn(t, "stuck:"+hold), `
 		await fire("tool_result", { toolName: "bash", toolCallId: "t1", input: { command: "true" }, isError: false });
 	`)
 	if took > 10*time.Second {
