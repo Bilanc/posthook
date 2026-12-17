@@ -44,7 +44,10 @@ func Canonicalize(path string) string {
 }
 
 // RelPathInRepo returns abs relative to repoRoot, or empty string if abs is
-// outside the repo.
+// outside the repo. The path is written the way git writes it, with forward
+// slashes on every system: it is stored, sent to the cloud, and compared with
+// the names git gives for the files of a commit. With the backslashes Windows
+// uses, src\a.go and git's src/a.go would never be the same file.
 func RelPathInRepo(repoRoot, abs string) string {
 	r, err := filepath.Rel(repoRoot, abs)
 	if err != nil {
@@ -53,7 +56,7 @@ func RelPathInRepo(repoRoot, abs string) string {
 	if r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
 		return ""
 	}
-	return r
+	return filepath.ToSlash(r)
 }
 
 // BypassEnv returns the current environment with POSTHOOK_BYPASS=1 added.
