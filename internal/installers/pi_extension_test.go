@@ -74,12 +74,7 @@ func runPiExtension(t *testing.T, node, bin, scenario string) time.Duration {
 // own file in dir.
 func fakePosthook(t *testing.T, dir string) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "posthook")
-	mustWrite(t, bin, "#!/bin/sh\ncat > \""+dir+"/$$.json\"\n")
-	if err := os.Chmod(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return bin
+	return standIn(t, "save:"+dir)
 }
 
 func sentToolUseIDs(t *testing.T, dir string) []string {
@@ -141,12 +136,7 @@ func TestPiExtensionReportsFailedFileToolsThatChangedTheFile(t *testing.T) {
 // wait in session_shutdown.
 func TestPiExtensionDoesNotHoldPiOpen(t *testing.T) {
 	node := requireNodeTS(t)
-	bin := filepath.Join(t.TempDir(), "posthook")
-	mustWrite(t, bin, "#!/bin/sh\nsleep 30\n")
-	if err := os.Chmod(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	took := runPiExtension(t, node, bin, `
+	took := runPiExtension(t, node, standIn(t, "stuck"), `
 		await fire("tool_result", { toolName: "bash", toolCallId: "t1", input: { command: "true" }, isError: false });
 	`)
 	if took > 10*time.Second {
@@ -158,13 +148,8 @@ func TestPiExtensionDoesNotHoldPiOpen(t *testing.T) {
 // sitting out the flush timeout.
 func TestPiExtensionShutdownDoesNotWaitOutTheTimeout(t *testing.T) {
 	node := requireNodeTS(t)
-	bin := filepath.Join(t.TempDir(), "posthook")
-	mustWrite(t, bin, "#!/bin/sh\nsleep 0.3\ncat > /dev/null\n")
-	if err := os.Chmod(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	// Shutdown starts while the ingest is still running, so it waits for it.
-	took := runPiExtension(t, node, bin, `
+	took := runPiExtension(t, node, standIn(t, "slow"), `
 		await fire("tool_result", { toolName: "bash", toolCallId: "t1", input: { command: "true" }, isError: false });
 	`)
 	if took > 1800*time.Millisecond {

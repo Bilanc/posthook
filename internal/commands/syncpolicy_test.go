@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -201,6 +202,18 @@ func TestFlushAndAdopt_AdoptsPolicyWhenMarkSyncedFails(t *testing.T) {
 // the test ends), so adopting a policy cannot persist it.
 func readOnlyConfigDir(t *testing.T) (undo func()) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		// A directory's permissions do not stop a file in it being replaced
+		// on Windows. A file marked read-only cannot be renamed over, and
+		// that is how config.json is written.
+		path := config.Path()
+		if err := os.Chmod(path, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		undo = func() { _ = os.Chmod(path, 0o644) }
+		t.Cleanup(undo)
+		return undo
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}

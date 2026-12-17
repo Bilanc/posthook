@@ -126,6 +126,12 @@ func wantRanges(t *testing.T, db *store.DB, sessionID string, want ...rangeRow) 
 	}
 }
 
+// bashPath is a file's path as an agent writes it into a bash command. On
+// Windows that is with forward slashes (C:/repo/a.txt), which Git Bash takes:
+// unquoted, the backslashes of C:\repo\a.txt are escapes to bash, and no
+// command with them in it would have written the file.
+func bashPath(path string) string { return filepath.ToSlash(path) }
+
 func gitIn(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...)
@@ -448,7 +454,7 @@ func testQueuedShellRewrites(t *testing.T, home string) {
 	bash := func(content string, at time.Time) {
 		deliverAt(t, "claude-code", repo, map[string]any{
 			"hook_event_name": "PostToolUse", "session_id": "queued-1", "cwd": repo,
-			"tool_name": "Bash", "tool_input": map[string]any{"command": "cat > " + path + " <<'EOF'\n" + content + "EOF"},
+			"tool_name": "Bash", "tool_input": map[string]any{"command": "cat > " + bashPath(path) + " <<'EOF'\n" + content + "EOF"},
 		}, at)
 	}
 	bash("one\n", fired)
@@ -506,7 +512,7 @@ func testShellRewriteFoundLowerInTheFile(t *testing.T, home string) {
 	writeFile(t, path, "# header\n\nalpha\nbeta\n")
 	deliver(t, "claude-code", repo, map[string]any{
 		"hook_event_name": "PostToolUse", "session_id": "shifted-1", "cwd": repo,
-		"tool_name": "Bash", "tool_input": map[string]any{"command": "cat > " + path + " <<'EOF'\nalpha\nbeta\nEOF"},
+		"tool_name": "Bash", "tool_input": map[string]any{"command": "cat > " + bashPath(path) + " <<'EOF'\nalpha\nbeta\nEOF"},
 	})
 	db := openDB(t)
 	wantCounts(t, db, "shifted-1", [2]int64{2, 0})
@@ -523,7 +529,7 @@ func testShellRewriteWithALineChangedSince(t *testing.T, home string) {
 	writeFile(t, path, "one\nTWO\nthree\n")
 	deliver(t, "claude-code", repo, map[string]any{
 		"hook_event_name": "PostToolUse", "session_id": "changed-1", "cwd": repo,
-		"tool_name": "Bash", "tool_input": map[string]any{"command": "cat > " + path + " <<'EOF'\none\ntwo\nthree\nEOF"},
+		"tool_name": "Bash", "tool_input": map[string]any{"command": "cat > " + bashPath(path) + " <<'EOF'\none\ntwo\nthree\nEOF"},
 	})
 	db := openDB(t)
 	wantCounts(t, db, "changed-1", [2]int64{3, 0})
@@ -561,7 +567,7 @@ func testShellRewriteNotMovedOntoALaterCopy(t *testing.T, home string) {
 	writeFile(t, path, "foo\nbaz\nfoo\nbar\n")
 	deliver(t, "claude-code", repo, map[string]any{
 		"hook_event_name": "PostToolUse", "session_id": "copy-1", "cwd": repo,
-		"tool_name": "Bash", "tool_input": map[string]any{"command": "cat > " + path + " <<'EOF'\nfoo\nbar\nEOF"},
+		"tool_name": "Bash", "tool_input": map[string]any{"command": "cat > " + bashPath(path) + " <<'EOF'\nfoo\nbar\nEOF"},
 	})
 	db := openDB(t)
 	wantCounts(t, db, "copy-1", [2]int64{1, 0})
@@ -810,17 +816,17 @@ func testShellRewrite(t *testing.T, home string) {
 
 	v1 := "#!/bin/sh\nset -e\necho one\necho two\n"
 	writeFile(t, path, v1)
-	bash("cat > " + path + " <<'EOF'\n" + v1 + "EOF")
+	bash("cat > " + bashPath(path) + " <<'EOF'\n" + v1 + "EOF")
 
 	// The agent rewrites the whole script to change one line. The file is
 	// still untracked, so only posthook's last copy can tell.
 	v2 := "#!/bin/sh\nset -e\necho one\necho 2\n"
 	writeFile(t, path, v2)
-	bash("cat > " + path + " <<'EOF'\n" + v2 + "EOF")
+	bash("cat > " + bashPath(path) + " <<'EOF'\n" + v2 + "EOF")
 
 	// An append is new wherever it lands.
 	writeFile(t, path, v2+"echo three\n")
-	bash("echo 'echo three' >> " + path)
+	bash("echo 'echo three' >> " + bashPath(path))
 
 	db := openDB(t)
 	wantCounts(t, db, "shell-1", [2]int64{4, 0}, [2]int64{1, 1}, [2]int64{1, 0})
