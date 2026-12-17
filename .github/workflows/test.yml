@@ -39,13 +39,19 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      # Only the packages whose tests already pass on Windows. The others
-      # still assume a POSIX machine: they isolate by setting HOME, which
-      # Windows ignores in favour of USERPROFILE, or they run /bin/sh scripts
-      # or a test binary built without .exe. Add each package here once its
-      # tests are made portable.
+      # Only the packages whose tests already pass on Windows. The four left
+      # out (cmd/posthook, commands, ingest, installers) still have tests that
+      # assume a POSIX machine: a stand-in posthook that is a /bin/sh script, a
+      # bash command built around a Windows path, a directory made read-only
+      # with chmod, or code that is not ported yet. Add each package here once
+      # its tests pass.
       - name: Test (portable packages)
-        run: go test -timeout 15m ./internal/lineranges/... ./internal/store/... ./internal/transcript/...
+        run: >-
+          go test -timeout 15m
+          ./internal/carry/... ./internal/config/... ./internal/gitx/...
+          ./internal/lineranges/... ./internal/notes/... ./internal/proxy/...
+          ./internal/spool/... ./internal/store/... ./internal/sync/...
+          ./internal/testenv/... ./internal/transcript/... ./internal/wslpath/...
 
       # How hook commands are written and recognised on Windows. The rest of
       # the installers package still writes into HOME.
