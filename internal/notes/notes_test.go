@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/bilanc/posthook/internal/paths"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 // isolateGit gives the test a global git config of its own, with an identity
@@ -31,7 +32,7 @@ func isolateGit(t *testing.T) {
 	if err := os.WriteFile(global, []byte("[user]\n\tname = t\n\temail = t@x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("GIT_CONFIG_GLOBAL", global)
 }

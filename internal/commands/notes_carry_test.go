@@ -13,6 +13,7 @@ import (
 	"github.com/bilanc/posthook/internal/notes"
 	"github.com/bilanc/posthook/internal/paths"
 	"github.com/bilanc/posthook/internal/store"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 // These tests run `posthook notes carry` the way a CI job does: in a clone
@@ -65,7 +66,7 @@ func teammateClone(t *testing.T, remote string) string {
 	t.Helper()
 	_ = store.Close()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
 	if err := os.MkdirAll(filepath.Join(home, ".posthook"), 0o755); err != nil {

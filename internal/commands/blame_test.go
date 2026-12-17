@@ -14,6 +14,7 @@ import (
 	"github.com/bilanc/posthook/internal/paths"
 	"github.com/bilanc/posthook/internal/spool"
 	"github.com/bilanc/posthook/internal/store"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 // These tests run `posthook blame`'s line matching against real git
@@ -25,7 +26,7 @@ func blameHome(t *testing.T) string {
 	t.Helper()
 	_ = store.Close()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
 	t.Setenv("POSTHOOK_BYPASS", "1")
@@ -215,7 +216,7 @@ func TestBlameOnATeammatesClone(t *testing.T) {
 	// the session or the commit. All it has is the note.
 	_ = store.Close()
 	mate := t.TempDir()
-	t.Setenv("HOME", mate)
+	testenv.SetHome(t, mate)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(mate, ".config"))
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(mate, ".gitconfig"))
 	if err := os.MkdirAll(filepath.Join(mate, ".posthook"), 0o755); err != nil {

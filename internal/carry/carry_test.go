@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bilanc/posthook/internal/paths"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 // These tests build real repositories with plain git: a branch whose commits
@@ -32,7 +33,7 @@ type testRepo struct {
 func isolate(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")

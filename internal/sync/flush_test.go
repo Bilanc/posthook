@@ -13,6 +13,7 @@ import (
 
 	"github.com/bilanc/posthook/internal/config"
 	"github.com/bilanc/posthook/internal/store"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 var (
@@ -33,7 +34,7 @@ func openTestStore(t *testing.T) *store.DB {
 			testStoreErr = err
 			return
 		}
-		os.Setenv("HOME", home)
+		testenv.UseHome(home)
 		testStore, testStoreErr = store.Open()
 	})
 	if testStoreErr != nil {

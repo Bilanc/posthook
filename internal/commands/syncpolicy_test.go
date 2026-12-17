@@ -14,6 +14,7 @@ import (
 	"github.com/bilanc/posthook/internal/config"
 	"github.com/bilanc/posthook/internal/store"
 	pksync "github.com/bilanc/posthook/internal/sync"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 var (
@@ -24,8 +25,8 @@ var (
 
 // openTestStore opens this package's single store under a throwaway HOME.
 // store.Open caches one handle per process, so it is opened once and emptied
-// per test; config.json still follows each test's own t.Setenv("HOME"), which
-// must come after this call so the store's HOME is what gets restored.
+// per test; config.json still follows each test's own testenv.SetHome, which
+// must come after this call so the store's home is what gets restored.
 func openTestStore(t *testing.T) *store.DB {
 	t.Helper()
 	testStoreOnce.Do(func() {
@@ -34,7 +35,7 @@ func openTestStore(t *testing.T) *store.DB {
 			testStoreErr = err
 			return
 		}
-		os.Setenv("HOME", home)
+		testenv.UseHome(home)
 		testStore, testStoreErr = store.Open()
 	})
 	if testStoreErr != nil {
@@ -127,7 +128,7 @@ func saveFullModeConfig(t *testing.T, endpoint string) {
 
 // The server may tighten a machine to metadata-only; it may never widen one.
 func TestAdoptServerPolicy_TightensButNeverWidens(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testenv.SetHome(t, t.TempDir())
 	t.Setenv("POSTHOOK_CLOUD_SYNC_MODE", "")
 	cloud := config.CloudConfig{Endpoint: "https://api.example", Token: "tok", Enabled: true, SyncMode: config.SyncModeFull}
 	if err := config.Save(config.Config{Cloud: cloud}); err != nil {
@@ -166,7 +167,7 @@ func TestAdoptServerPolicy_TightensButNeverWidens(t *testing.T) {
 // again on the next attempt and must not do so in full.
 func TestFlushAndAdopt_AdoptsPolicyWhenMarkSyncedFails(t *testing.T) {
 	db := openTestStore(t)
-	t.Setenv("HOME", t.TempDir())
+	testenv.SetHome(t, t.TempDir())
 	t.Setenv("POSTHOOK_CLOUD_SYNC_MODE", "")
 	srv := newPolicyServer(t)
 	// Once the batch is on the wire, make the post-2xx UPDATE fail.
@@ -248,7 +249,7 @@ func TestSyncLoopTick_PinsOrgPolicyAcrossConfigReloads(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := openTestStore(t)
-			t.Setenv("HOME", t.TempDir())
+			testenv.SetHome(t, t.TempDir())
 			t.Setenv("POSTHOOK_CLOUD_SYNC_MODE", "")
 			srv := newPolicyServer(t)
 			saveFullModeConfig(t, srv.URL)
@@ -284,7 +285,7 @@ func TestSyncLoopTick_ExplicitSetFullLiftsPin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := openTestStore(t)
-			t.Setenv("HOME", t.TempDir())
+			testenv.SetHome(t, t.TempDir())
 			t.Setenv("POSTHOOK_CLOUD_SYNC_MODE", "")
 			srv := newPolicyServer(t)
 			saveFullModeConfig(t, srv.URL)
@@ -328,7 +329,7 @@ func TestSyncLoopTick_UnrelatedConfigEditKeepsPin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := openTestStore(t)
-			t.Setenv("HOME", t.TempDir())
+			testenv.SetHome(t, t.TempDir())
 			t.Setenv("POSTHOOK_CLOUD_SYNC_MODE", "")
 			srv := newPolicyServer(t)
 			saveFullModeConfig(t, srv.URL)
@@ -359,7 +360,7 @@ func TestSyncLoopTick_UnrelatedConfigEditKeepsPin(t *testing.T) {
 // as the change it is.
 func TestSyncLoopTick_RetriesWritingPolicyThenHonoursExplicitFull(t *testing.T) {
 	db := openTestStore(t)
-	t.Setenv("HOME", t.TempDir())
+	testenv.SetHome(t, t.TempDir())
 	t.Setenv("POSTHOOK_CLOUD_SYNC_MODE", "")
 	srv := newPolicyServer(t)
 	saveFullModeConfig(t, srv.URL)

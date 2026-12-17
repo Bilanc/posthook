@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/bilanc/posthook/internal/paths"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 // A note recorded for a commit has one writer. A derived note (`posthook
@@ -21,7 +22,7 @@ import (
 func alone(t *testing.T) {
 	t.Helper()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("POSTHOOK_BYPASS", "1")
 }
