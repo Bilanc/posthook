@@ -22,6 +22,11 @@ func TestWSLHookIngestHelper(t *testing.T) {
 	if os.Getenv("POSTHOOK_TEST_ACT_AS_INGEST") != "1" {
 		t.Skip("helper process for TestWSLHookSelfTest")
 	}
+	// A TestMain that gives the package a home of its own runs in this
+	// process too. The event belongs under the home the hook started with.
+	if home := os.Getenv("POSTHOOK_TEST_INGEST_HOME"); home != "" {
+		os.Setenv("HOME", home)
+	}
 	if err := ingest.SpoolAgentEvent("github-copilot"); err != nil {
 		os.Exit(1)
 	}
@@ -62,7 +67,7 @@ func wslStandIns(t *testing.T, corrupt bool) (posthook string) {
 	}
 	writeScript(t, filepath.Join(bin, "wsl.exe"), "while [ \"$1\" != \"-e\" ]; do shift; done\nshift\n"+feed+"\"$@\"\n")
 	posthook = filepath.Join(bin, "tools dir", "posthook")
-	writeScript(t, posthook, "POSTHOOK_TEST_ACT_AS_INGEST=1 exec '"+self+"' -test.run='^TestWSLHookIngestHelper$'\n")
+	writeScript(t, posthook, "POSTHOOK_TEST_ACT_AS_INGEST=1 POSTHOOK_TEST_INGEST_HOME=\"$HOME\" exec '"+self+"' -test.run='^TestWSLHookIngestHelper$'\n")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return posthook
 }
