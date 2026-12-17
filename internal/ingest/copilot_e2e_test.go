@@ -29,6 +29,11 @@ const copilotCLIStreamFixture = `{"type":"session.start","data":{"sessionId":"60
 func isolateIngest(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
+	// The store keeps one open database for the whole process. Close the one
+	// an earlier test left, so that this test opens its own, and close this
+	// test's before its home is removed: Windows does not delete an open file.
+	_ = store.Close()
+	t.Cleanup(func() { _ = store.Close() })
 	testenv.SetHome(t, home)
 	t.Setenv("COPILOT_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
@@ -79,8 +84,8 @@ func deliver(t *testing.T, agent, cwd string, payload map[string]any) {
 
 // openDB returns the process-cached store handle. store.Open caches one
 // handle per process, so the end-to-end scenarios below share a single
-// isolated HOME and never close it; they stay independent through distinct
-// session ids and repos.
+// isolated HOME and do not close it themselves (isolateIngest does, when the
+// test ends); they stay independent through distinct session ids and repos.
 func openDB(t *testing.T) *store.DB {
 	t.Helper()
 	db, err := store.Open()
