@@ -14,25 +14,31 @@ func TestOldBinariesFindsOnlyWhatPosthookMovedAside(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{
 		"posthook.exe",
-		"posthook.exe.old-1a2b3c4d", // install.ps1: eight hex digits
-		"posthook.exe.old-4321",     // posthook uninstall: its process id
-		"POSTHOOK.EXE.OLD-0F0F0F0F", // Windows does not care about case
-		// Somebody's own copies, which only look alike.
+		"posthook.exe.posthook-old-1a2b3c4d", // install.ps1: eight hex digits
+		"posthook.exe.posthook-old-4321",     // posthook uninstall: its process id
+		"POSTHOOK.EXE.POSTHOOK-OLD-0F0F0F0F", // Windows does not care about case
+		// Somebody's own copies. A date or a number after ".old-" is what a
+		// person calls a backup, so none of these is posthook's.
+		"posthook.exe.old-20261218",
+		"posthook.exe.old-1a2b3c4d",
+		"posthook.exe.old-4321",
 		"posthook.exe.old-manual",
-		"posthook.exe.old-backup-2026",
-		"posthook.exe.old-1a2b3c4",   // seven hex digits
-		"posthook.exe.old-1a2b3c4d5", // nine
-		"posthook.exe.old-",
 		"posthook.exe.older",
 		"posthook.exe.bak",
-		"other.exe.old-1a2b3c4d",
+		// The mark, but not what posthook puts after it.
+		"posthook.exe.posthook-old-manual",
+		"posthook.exe.posthook-old-backup-2026",
+		"posthook.exe.posthook-old-1a2b3c4",   // seven hex digits
+		"posthook.exe.posthook-old-1a2b3c4d5", // nine
+		"posthook.exe.posthook-old-",
+		"other.exe.posthook-old-1a2b3c4d",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// A folder with the same kind of name is not a binary.
-	if err := os.Mkdir(filepath.Join(dir, "posthook.exe.old-5a5a5a5a"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, "posthook.exe.posthook-old-5a5a5a5a"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -41,7 +47,7 @@ func TestOldBinariesFindsOnlyWhatPosthookMovedAside(t *testing.T) {
 		got = append(got, filepath.Base(path))
 	}
 	sort.Strings(got)
-	want := []string{"POSTHOOK.EXE.OLD-0F0F0F0F", "posthook.exe.old-1a2b3c4d", "posthook.exe.old-4321"}
+	want := []string{"POSTHOOK.EXE.POSTHOOK-OLD-0F0F0F0F", "posthook.exe.posthook-old-1a2b3c4d", "posthook.exe.posthook-old-4321"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("oldBinaries = %v, want %v", got, want)
 	}
@@ -52,14 +58,18 @@ func TestOldBinariesFindsOnlyWhatPosthookMovedAside(t *testing.T) {
 }
 
 func TestAfterExitScript(t *testing.T) {
-	got, err := afterExitScript(`C:\Windows\System32\ping.exe`, []string{"posthook.exe.old-4321"})
+	one := `C:\Users\me\.local\bin\posthook.exe.posthook-old-4321`
+	got, env, err := afterExitScript(`C:\Windows\System32\ping.exe`, []string{one})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := `for /l %i in (1,1,30) do (C:\Windows\System32\ping.exe -n 2 127.0.0.1 >nul & ` +
-		`del /f /q posthook.exe.old-4321 >nul 2>nul & if not exist posthook.exe.old-4321 exit)`
+		`del /f /q "!POSTHOOK_REMOVE_0!" >nul 2>nul & if not exist "!POSTHOOK_REMOVE_0!" exit)`
 	if got != want {
 		t.Errorf("one file:\n got %s\nwant %s", got, want)
+	}
+	if wantEnv := []string{"POSTHOOK_REMOVE_0=" + one}; !reflect.DeepEqual(env, wantEnv) {
+		t.Errorf("one file: environment %q, want %q", env, wantEnv)
 	}
 	// cmd.exe pairs up % signs to find variables, so the loop variable has
 	// to stay the only one.
@@ -67,39 +77,61 @@ func TestAfterExitScript(t *testing.T) {
 		t.Errorf("the command has %d %% signs, want 1: %s", n, got)
 	}
 
-	got, err = afterExitScript("ping", []string{"posthook.exe.old-4321", "posthook.exe.old-1a2b3c4d"})
+	two := `C:\Users\me\.local\bin\posthook.exe.posthook-old-1a2b3c4d`
+	got, env, err = afterExitScript("ping", []string{one, two})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want = `for /l %i in (1,1,30) do (ping -n 2 127.0.0.1 >nul & ` +
-		`del /f /q posthook.exe.old-4321 posthook.exe.old-1a2b3c4d >nul 2>nul & ` +
-		`if not exist posthook.exe.old-4321 if not exist posthook.exe.old-1a2b3c4d exit)`
+		`del /f /q "!POSTHOOK_REMOVE_0!" "!POSTHOOK_REMOVE_1!" >nul 2>nul & ` +
+		`if not exist "!POSTHOOK_REMOVE_0!" if not exist "!POSTHOOK_REMOVE_1!" exit)`
 	if got != want {
 		t.Errorf("two files:\n got %s\nwant %s", got, want)
 	}
+	if wantEnv := []string{"POSTHOOK_REMOVE_0=" + one, "POSTHOOK_REMOVE_1=" + two}; !reflect.DeepEqual(env, wantEnv) {
+		t.Errorf("two files: environment %q, want %q", env, wantEnv)
+	}
 
-	// A name cmd.exe would read as something else is refused, not quoted.
-	// That includes a wildcard: it would delete files nobody listed.
-	for _, bad := range []string{"post hook.exe", `"posthook.exe"`, "a&b.exe", "100%.exe", "a^b", "(x).exe", "*", "", `dir\posthook.exe`, "a*b", "posthook.exe.old-*", "posthook.exe.old-?"} {
-		if _, err := afterExitScript("ping", []string{bad}); err == nil {
+	// A path is never written into the command, so nothing in it can be read
+	// as part of one: a network folder, and every character that is allowed
+	// in a folder's name and means something to cmd.exe.
+	odd := `\\fileserver\tools\R&D 100% (new) ^x!\posthook.exe.posthook-old-4321`
+	got, env, err = afterExitScript("ping", []string{odd})
+	if err != nil {
+		t.Fatalf("a path with characters cmd.exe gives a meaning to: %v", err)
+	}
+	if strings.Contains(got, "fileserver") || strings.Contains(got, "R&D") || strings.Count(got, "%") != 1 {
+		t.Errorf("the path is in the command: %s", got)
+	}
+	if wantEnv := []string{"POSTHOOK_REMOVE_0=" + odd}; !reflect.DeepEqual(env, wantEnv) {
+		t.Errorf("environment %q, want %q", env, wantEnv)
+	}
+
+	// What is not the name of one file is refused. That includes a wildcard,
+	// which del would follow to files nobody listed.
+	for _, bad := range []string{"", "*", `C:\bin\a*b`, `C:\bin\posthook.exe.posthook-old-*`, `C:\bin\posthook.exe.posthook-old-?`, `C:\bin\"posthook.exe"`, "C:\\bin\\a\nb", "C:\\bin\\a\x00b"} {
+		if _, _, err := afterExitScript("ping", []string{bad}); err == nil {
 			t.Errorf("afterExitScript accepted %q", bad)
 		}
 	}
-	if _, err := afterExitScript("ping", nil); err == nil {
+	if _, _, err := afterExitScript("ping", nil); err == nil {
 		t.Error("afterExitScript accepted no files at all")
 	}
 
 	// More files than one command line should carry: the first ones go now.
 	var many []string
 	for i := 0; i < 100; i++ {
-		many = append(many, fmt.Sprintf("posthook.exe.old-%d", 1000+i))
+		many = append(many, fmt.Sprintf(`C:\bin\posthook.exe.posthook-old-%d`, 1000+i))
 	}
-	got, err = afterExitScript("ping", many)
+	got, env, err = afterExitScript("ping", many)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) > 2000 || !strings.Contains(got, "posthook.exe.old-1000 ") || strings.Contains(got, "posthook.exe.old-1099") {
-		t.Errorf("100 files gave a command of %d characters: %s", len(got), got)
+	if len(got) > 2000 || len(env) != removeAtOnce || !strings.Contains(got, `"!POSTHOOK_REMOVE_15!"`) || strings.Contains(got, "POSTHOOK_REMOVE_16") {
+		t.Errorf("100 files gave a command of %d characters for %d files: %s", len(got), len(env), got)
+	}
+	if env[0] != `POSTHOOK_REMOVE_0=C:\bin\posthook.exe.posthook-old-1000` || env[removeAtOnce-1] != `POSTHOOK_REMOVE_15=C:\bin\posthook.exe.posthook-old-1015` {
+		t.Errorf("100 files: the first %d are not the ones handed over: %q", removeAtOnce, env)
 	}
 }
 

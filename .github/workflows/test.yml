@@ -55,10 +55,13 @@ jobs:
       - name: Test (hook commands)
         run: go test -run "TestPosthookCommand|TestPowerShellCommand|TestIsPosthookCommand|TestHookScript" ./internal/installers/
 
-      # How the uninstall and identity prompts read answers. The rest of
-      # the commands package still writes into HOME.
-      - name: Test (terminal prompts)
-        run: go test -run "TestConfirm|TestPromptIdentity" ./internal/commands/
+      # How the uninstall and identity prompts read answers, and how a binary
+      # that was moved aside is found and deleted: the last by a real cmd.exe,
+      # in a plain folder, one with a name cmd.exe gives a meaning to, and a
+      # network folder. -v shows whether the network folder was there to try.
+      # The rest of the commands package still writes into HOME.
+      - name: Test (terminal prompts and binaries moved aside)
+        run: go test -v -run "TestConfirm|TestPromptIdentity|TestOldBinaries|TestAfterExitScript|TestRemoveAfterExit" ./internal/commands/
 
       # The command as a user runs it. This is where install.ps1 is run for
       # real: an install from a release this test builds and serves itself,

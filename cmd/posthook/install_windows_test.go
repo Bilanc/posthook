@@ -147,11 +147,14 @@ func TestWindowsInstaller(t *testing.T) {
 			}
 		}
 
-		// A copy the user made by hand, with a name close to the ones posthook
-		// gives a binary it moved aside. It is theirs: neither the update nor
-		// the uninstall may delete it.
-		backup := "posthook.exe.old-manual"
-		writeFile(t, filepath.Join(binDir, backup), []byte("the user's own copy"))
+		// Copies the user made by hand, with names close to the ones posthook
+		// gives a binary it moved aside: one with a word after it, one with a
+		// date. They are theirs: neither the update nor the uninstall may
+		// delete them.
+		backups := []string{"posthook.exe.old-manual", "posthook.exe.old-20261218"}
+		for _, backup := range backups {
+			writeFile(t, filepath.Join(binDir, backup), []byte("the user's own copy"))
+		}
 
 		// Something of posthook's has to be running while the binary under it
 		// is replaced. On a real machine that is the spool worker: a hook
@@ -174,17 +177,19 @@ func TestWindowsInstaller(t *testing.T) {
 		// The worker still runs the 0.0.1 binary, so Windows cannot have
 		// deleted it: it is there under the name it was moved aside to. If it
 		// is not, this test is no longer replacing a binary that is in use.
-		if aside := filesStarting(binDir, "posthook.exe.old-", backup); len(aside) == 0 {
+		if aside := filesStarting(binDir, "posthook.exe.posthook-old-"); len(aside) == 0 {
 			t.Errorf("a worker runs the old binary, and the update left no binary moved aside")
 		}
 		// The worker ends, and what the update left behind to delete the old
 		// binary gets to do it.
 		old.stop()
-		if left := waitUntilGone(binDir, "posthook.exe.old-", 45*time.Second, backup); len(left) > 0 {
+		if left := waitUntilGone(binDir, "posthook.exe.posthook-old-", 45*time.Second); len(left) > 0 {
 			t.Errorf("binaries moved aside by the update are still there: %v", left)
 		}
-		if _, err := os.Stat(filepath.Join(binDir, backup)); err != nil {
-			t.Errorf("the update deleted a file of the user's that posthook did not make: %v", err)
+		for _, backup := range backups {
+			if _, err := os.Stat(filepath.Join(binDir, backup)); err != nil {
+				t.Errorf("the update deleted a file of the user's that posthook did not make: %v", err)
+			}
 		}
 
 		// An uninstall on a machine where an agent was used a moment ago: a
@@ -199,11 +204,13 @@ func TestWindowsInstaller(t *testing.T) {
 		if !current.endsWithin(15 * time.Second) {
 			t.Errorf("the uninstall left the worker running")
 		}
-		if left := waitUntilGone(binDir, "posthook.exe", 45*time.Second, backup); len(left) > 0 {
+		if left := waitUntilGone(binDir, "posthook.exe", 45*time.Second, backups...); len(left) > 0 {
 			t.Errorf("after the uninstall the binary is still there: %v\nuninstall output:\n%s", left, out)
 		}
-		if _, err := os.Stat(filepath.Join(binDir, backup)); err != nil {
-			t.Errorf("the uninstall deleted a file of the user's that posthook did not make: %v", err)
+		for _, backup := range backups {
+			if _, err := os.Stat(filepath.Join(binDir, backup)); err != nil {
+				t.Errorf("the uninstall deleted a file of the user's that posthook did not make: %v", err)
+			}
 		}
 		if _, err := os.Stat(filepath.Join(home, ".posthook")); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("after the uninstall %s is still there (%v)\nuninstall output:\n%s", filepath.Join(home, ".posthook"), err, out)
@@ -240,7 +247,7 @@ func TestWindowsInstaller(t *testing.T) {
 			t.Errorf("the update put a second posthook in the default folder: %s", stray)
 		}
 		// The binary the update itself ran from goes a moment after it ends.
-		if left := waitUntilGone(custom, "posthook.exe.old-", 45*time.Second); len(left) > 0 {
+		if left := waitUntilGone(custom, "posthook.exe.posthook-old-", 45*time.Second); len(left) > 0 {
 			t.Errorf("binaries moved aside by the update are still there: %v", left)
 		}
 	})

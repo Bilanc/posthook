@@ -62,8 +62,10 @@ func TestWindowsInstallerKeepsToItsRules(t *testing.T) {
 
 	// What the script has to keep doing, each by the text that does it.
 	required := []struct{ text, why string }{
-		{`-notmatch '^posthook\.exe\.old-([0-9a-f]{8}|[0-9]+)$'`,
-			"only a binary that posthook moved aside itself is deleted: the names oldBinaryTag accepts in internal/commands/ownbinary.go"},
+		{`-notmatch '^posthook\.exe\.posthook-old-([0-9a-f]{8}|[0-9]+)$'`,
+			"only a binary that posthook moved aside itself is deleted: oldBinaryMark and the names oldBinaryTag accepts in internal/commands/ownbinary.go"},
+		{`$target + '.posthook-old-' +`,
+			"a binary is moved aside under oldBinaryMark, the one name the cleanup looks for"},
 		{`-notmatch '^https://'`,
 			"release files are only fetched over https, or from this machine"},
 	}

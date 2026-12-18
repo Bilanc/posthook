@@ -197,16 +197,18 @@
         param([string]$Source, [string]$Dir)
         New-Item -ItemType Directory -Force -Path $Dir | Out-Null
         $target = Join-Path $Dir 'posthook.exe'
-        foreach ($stale in @(Get-ChildItem -LiteralPath $Dir -Filter 'posthook.exe.old-*' -ErrorAction SilentlyContinue)) {
-            # Only what posthook moved aside itself: eight hex digits from
-            # this script, or the process id that `posthook uninstall` uses.
-            # A file somebody named posthook.exe.old-backup is theirs.
-            if ($stale.PSIsContainer -or $stale.Name -notmatch '^posthook\.exe\.old-([0-9a-f]{8}|[0-9]+)$') { continue }
+        foreach ($stale in @(Get-ChildItem -LiteralPath $Dir -Filter 'posthook.exe.posthook-old-*' -ErrorAction SilentlyContinue)) {
+            # Only what posthook moved aside itself: its own name in the
+            # mark, then eight hex digits from this script or the process id
+            # that `posthook uninstall` uses. A copy somebody made by hand,
+            # posthook.exe.old-20261218 say, does not have the mark and is
+            # theirs.
+            if ($stale.PSIsContainer -or $stale.Name -notmatch '^posthook\.exe\.posthook-old-([0-9a-f]{8}|[0-9]+)$') { continue }
             try { Remove-Item -LiteralPath $stale.FullName -Force } catch { }
         }
         $aside = $null
         if (Test-Path -LiteralPath $target) {
-            $aside = $target + '.old-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+            $aside = $target + '.posthook-old-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
             Move-Item -LiteralPath $target -Destination $aside -Force
         }
         try {
