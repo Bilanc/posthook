@@ -552,7 +552,32 @@ func runSyncConfigure(endpoint, token, enabled, syncMode string) error {
 	fmt.Printf("  endpoint:  %s\n", orDash(disk.Cloud.Endpoint))
 	fmt.Printf("  token:     %s\n", maskToken(disk.Cloud.Token))
 	fmt.Printf("  sync mode: %s\n", describeSyncMode(disk.Cloud))
+	if syncMode == config.SyncModeFull {
+		if note := envStillRestricts(); note != "" {
+			fmt.Printf("  note:      %s\n", note)
+		}
+	}
 	return nil
+}
+
+// envStillRestricts is what to tell someone who just set full from a
+// terminal whose POSTHOOK_CLOUD_SYNC_MODE says otherwise: the terminal a team
+// install was run in still has the variable. It holds posthook back whatever
+// the file says, and where posthook runs the sync loop itself the loop this
+// command just started again has it too. Empty when nothing holds back.
+func envStillRestricts() string {
+	v := os.Getenv("POSTHOOK_CLOUD_SYNC_MODE")
+	if strings.TrimSpace(v) == "" {
+		return ""
+	}
+	if mode, err := config.NormalizeSyncMode(v); err == nil && mode == config.SyncModeFull {
+		return ""
+	}
+	held := "posthook started from it"
+	if service.OnDemand() {
+		held += ", background sync included"
+	}
+	return fmt.Sprintf("POSTHOOK_CLOUD_SYNC_MODE=%s is set in this terminal and still holds %s, to that. To send in full, run this again from a new terminal.", strings.TrimSpace(v), held)
 }
 
 func orDash(s string) string {

@@ -436,6 +436,20 @@ func TestSettingTheSyncModeReachesTheRunningService(t *testing.T) {
 			t.Errorf("request %d after the mode was set to full went out in sync mode %q", i, req.mode)
 		}
 	}
+
+	// Set from the terminal the install was run in, which still has the
+	// variable: the loop that replaces the old one inherits it and stays
+	// restricted, and the command has to say so, not just report full.
+	out, code := run(t, append(append([]string{}, env...), "POSTHOOK_CLOUD_SYNC_MODE=metadata_only"), bin, "sync", "--set-sync-mode", "full")
+	if code != 0 {
+		t.Fatalf("`posthook sync --set-sync-mode full` exited with %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "POSTHOOK_CLOUD_SYNC_MODE=metadata_only is set in this terminal") {
+		t.Errorf("setting full from a terminal that has POSTHOOK_CLOUD_SYNC_MODE=metadata_only does not say that it still applies:\n%s", out)
+	}
+	if out, _ := posthook("sync", "--set-sync-mode", "full"); strings.Contains(out, "is set in this terminal") {
+		t.Errorf("setting full from a terminal without the variable warns about it:\n%s", out)
+	}
 }
 
 // promptMarker and fileContentMarker are text that must stay on the machine
