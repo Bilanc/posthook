@@ -78,6 +78,11 @@ const loopStartWait = 20 * time.Second
 // loopStopWait is how long a loop that was ended gets to let go of the lock.
 const loopStopWait = 10 * time.Second
 
+// pidSettleWait is how far apart the two looks are that have to agree on a
+// loop's pid before the process is ended (holderToEnd). A loop writes its pid
+// in the instant after it takes the lock.
+const pidSettleWait = 25 * time.Millisecond
+
 // holdAttempts and holdRetryWait are how often and how far apart a starting
 // loop tries for the lock before it concludes that another loop has it.
 const (
@@ -122,7 +127,14 @@ func HoldLoop(asService bool) (release func(), err error) {
 		}
 		time.Sleep(holdRetryWait)
 	}
+	// The pid first, before anything else: the file may still hold the pid
+	// of a loop that was ended without a chance to clear it (a sign-out, a
+	// stop), and from here on whoever sees the lock held reads the file to
+	// learn which process to end.
+	_ = f.Truncate(0)
+	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
 	release = func() {
+		_ = f.Truncate(0)
 		_ = filelock.Unlock(f)
 		_ = f.Close()
 	}
@@ -133,8 +145,6 @@ func HoldLoop(asService bool) (release func(), err error) {
 		release()
 		return nil, ErrNotInstalled
 	}
-	_ = f.Truncate(0)
-	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
 	return release, nil
 }
 
@@ -161,14 +171,39 @@ func loopHolder() (pid int, running bool) {
 	return pid, true
 }
 
+// holderToEnd is loopHolder for a caller that is about to end the process
+// it names. A loop writes its pid as soon as it has the lock, but for that
+// instant the file can still hold the pid of an earlier loop, which by now
+// may belong to any program. So the pid counts only when two looks, a moment
+// apart, find the lock held and the same pid.
+func holderToEnd() (pid int, running bool) {
+	for attempt := 0; attempt < 5; attempt++ {
+		first, running := loopHolder()
+		if !running {
+			return 0, false
+		}
+		time.Sleep(pidSettleWait)
+		second, running := loopHolder()
+		if !running {
+			return 0, false
+		}
+		if first == second {
+			return second, true
+		}
+	}
+	// A different loop at every look: something is starting and ending them
+	// faster than this can follow. Running, and nobody to name.
+	return 0, true
+}
+
 // LoopPIDs is the running sync loop, where posthook supervises it itself:
 // one pid, or none. Elsewhere it is always empty, and the loop is found by
-// its command line.
+// its command line. `posthook uninstall` ends the process it names.
 func LoopPIDs() []int {
 	if !OnDemand() {
 		return nil
 	}
-	if pid, running := loopHolder(); running && pid > 0 {
+	if pid, running := holderToEnd(); running && pid > 0 {
 		return []int{pid}
 	}
 	return nil
@@ -254,7 +289,7 @@ func startLoop(exe string) (int, error) {
 // stopLoop ends the running sync loop, if there is one, and waits for it to
 // let go of the lock.
 func stopLoop() error {
-	pid, running := loopHolder()
+	pid, running := holderToEnd()
 	if !running {
 		return nil
 	}

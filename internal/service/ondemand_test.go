@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -308,5 +309,45 @@ func TestReloadReplacesTheRunningLoopAndStartsNone(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if pid, running := loopHolder(); running {
 		t.Errorf("Reload started a loop (pid %d) though none was running", pid)
+	}
+}
+
+// The lock file outlives the loop that wrote it: a loop that is ended has no
+// chance to clear it. The pid in it then belongs to nothing, or by now to
+// some other program, and it is the pid `service uninstall` and `posthook
+// update` end. So it counts only while the lock is held, the loop that takes
+// the lock puts its own pid there first, and a loop that ends by itself
+// leaves none behind.
+func TestThePidInTheLockFileIsOnlyEverTheLoopHoldingTheLock(t *testing.T) {
+	onDemandHome(t)
+	if err := os.MkdirAll(filepath.Dir(loopLockPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const stale = "4242"
+	if err := os.WriteFile(loopLockPath(), []byte(stale), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if pid, running := holderToEnd(); running || pid != 0 {
+		t.Fatalf("with a pid left in the lock file and nothing holding the lock, holderToEnd() = %d, %v", pid, running)
+	}
+	if got := LoopPIDs(); len(got) != 0 {
+		t.Fatalf("LoopPIDs() = %v from a lock file nobody holds", got)
+	}
+
+	release, err := HoldLoop(false)
+	if err != nil {
+		t.Fatalf("HoldLoop: %v", err)
+	}
+	if data, _ := os.ReadFile(loopLockPath()); strings.TrimSpace(string(data)) != strconv.Itoa(os.Getpid()) {
+		release()
+		t.Fatalf("the lock file holds %q once a loop has the lock, want this process (%d)", data, os.Getpid())
+	}
+	if pid, running := holderToEnd(); !running || pid != os.Getpid() {
+		release()
+		t.Fatalf("holderToEnd() = %d, %v, want this process (%d) running", pid, running, os.Getpid())
+	}
+	release()
+	if data, _ := os.ReadFile(loopLockPath()); strings.TrimSpace(string(data)) != "" {
+		t.Errorf("a loop that ended by itself left %q in the lock file", data)
 	}
 }
