@@ -412,8 +412,12 @@ func (p uninstallPlan) execute() error {
 	// What the sweep by repository root cannot reach: a hook installed
 	// through a linked worktree that is gone, in a repository the store
 	// never saw by its own root.
-	if n := installers.RemoveTrackedHooks(); n > 0 {
-		step("removed %d more post-commit hook(s) posthook had installed", n)
+	removedHooks, keptHooks := installers.RemoveTrackedHooks()
+	if removedHooks > 0 {
+		step("removed %d more post-commit hook(s) posthook had installed", removedHooks)
+	}
+	for _, hookPath := range keptHooks {
+		step("left %s: it has lines that are not posthook's — take posthook's lines out by hand", hookPath)
 	}
 	if p.shadow.SymlinkExists {
 		removed, shadowPath, err := removeShadow(resolvePosthookBinaryPath())

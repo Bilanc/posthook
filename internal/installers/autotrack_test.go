@@ -363,14 +363,58 @@ func TestAHookWrittenThroughAWorktreeIsFoundAgainOnceTheWorktreeIsGone(t *testin
 		t.Fatal(err)
 	}
 
-	if n := RemoveTrackedHooks(); n != 1 {
-		t.Errorf("RemoveTrackedHooks() = %d, want 1", n)
+	// A third that someone has added a line of their own to. It still has
+	// posthook's marker, and deleting it would take their line with it.
+	added := initRepo(t)
+	if state, err := TrackRepo(added, testBin); err != nil || state != TrackInstalled {
+		t.Fatalf("TrackRepo: state %d, %v", state, err)
+	}
+	withTheirLine := readFile(t, hookOf(added)) + "echo theirs too\n"
+	if err := os.WriteFile(hookOf(added), []byte(withTheirLine), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	n, kept := RemoveTrackedHooks()
+	if n != 1 {
+		t.Errorf("RemoveTrackedHooks() removed %d, want 1", n)
 	}
 	if _, err := os.Stat(hookOf(repo)); !os.IsNotExist(err) {
 		t.Errorf("the hook is still in the repository after RemoveTrackedHooks: %v", err)
 	}
 	if got := readFile(t, hookOf(other)); got != theirs {
 		t.Errorf("a hook that is not posthook's was removed or changed:\n%s", got)
+	}
+	if got := readFile(t, hookOf(added)); got != withTheirLine {
+		t.Errorf("a hook with a line of someone else's was removed or changed:\n%s", got)
+	}
+	if len(kept) != 1 {
+		t.Fatalf("RemoveTrackedHooks() kept %v, want the one hook with someone's line in it", kept)
+	}
+	want, err = os.Stat(hookOf(added))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Stat(kept[0]); err != nil || !os.SameFile(got, want) {
+		t.Errorf("the hook reported as kept, %s (%v), is not %s", kept[0], err, hookOf(added))
+	}
+}
+
+// The hook posthook writes is only posthook's, on every system it is
+// written for and whatever the path of the binary.
+func TestTheHookPosthookWritesHoldsNothingElse(t *testing.T) {
+	for _, script := range []string{
+		hookScriptFor("/Users/a b/.local/bin/posthook", "darwin"),
+		hookScriptFor(`C:\Users\a b\.local\bin\posthook.exe`, "windows"),
+	} {
+		if !onlyPosthookHook(script) {
+			t.Errorf("onlyPosthookHook is false for the hook posthook writes:\n%s", script)
+		}
+		if onlyPosthookHook(script + "npm test\n") {
+			t.Errorf("onlyPosthookHook is true for a hook with someone's line added")
+		}
+	}
+	if onlyPosthookHook("#!/bin/sh\necho theirs\n") {
+		t.Error("onlyPosthookHook is true for a hook without posthook's marker")
 	}
 }
 

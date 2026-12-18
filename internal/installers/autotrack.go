@@ -251,7 +251,7 @@ func trackedHooks() []string {
 }
 
 // TrackedHooks is the hooks on the list that are still there and still
-// posthook's: what RemoveTrackedHooks would delete.
+// carry posthook's marker.
 func TrackedHooks() []string {
 	var out []string
 	for _, hookPath := range trackedHooks() {
@@ -262,15 +262,46 @@ func TrackedHooks() []string {
 	return out
 }
 
-// RemoveTrackedHooks deletes every hook on the list that is still posthook's
-// and returns how many it removed. A hook someone has replaced since is not
-// posthook's any more and stays.
-func RemoveTrackedHooks() int {
-	removed := 0
+// onlyPosthookHook reports whether a hook holds nothing but what posthook
+// writes: its marker, comments, and the two commands it runs. A hook that
+// someone has added a line of their own to is not only posthook's.
+func onlyPosthookHook(content string) bool {
+	if !isPosthookHook(content) {
+		return false
+	}
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "", strings.HasPrefix(line, "#"):
+			// Blank, the shebang, the marker, a comment: nothing that runs.
+		case strings.Contains(line, " ingest --kind git-commit "), strings.Contains(line, " notes configure "):
+			// The commands of posthook's hook (hookScriptFor).
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// RemoveTrackedHooks deletes the hooks on the list that hold nothing but
+// what posthook wrote, and returns how many it removed. A hook someone has
+// replaced since is not posthook's any more and stays. So does one that
+// still carries posthook's marker next to lines of someone else's: those are
+// returned in kept, for the caller to name, since nothing else leads back to
+// them.
+func RemoveTrackedHooks() (removed int, kept []string) {
 	for _, hookPath := range TrackedHooks() {
+		existing, err := os.ReadFile(hookPath)
+		if err != nil {
+			continue
+		}
+		if !onlyPosthookHook(string(existing)) {
+			kept = append(kept, hookPath)
+			continue
+		}
 		if err := os.Remove(hookPath); err == nil {
 			removed++
 		}
 	}
-	return removed
+	return removed, kept
 }

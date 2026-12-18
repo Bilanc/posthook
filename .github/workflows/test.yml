@@ -77,7 +77,7 @@ jobs:
       - name: Test (existing repositories are tracked by themselves)
         run: >-
           go test -timeout 10m -v
-          -run "TestTrackRepo|TestACommitRunsTheHook|TestAutoTrack|TestAHookWritten|TestCreateHook|TestAnAgentEvent|TestAHookNever|TestNothingIsTracked"
+          -run "TestTrackRepo|TestACommitRunsTheHook|TestAutoTrack|TestAHookWritten|TestCreateHook|TestTheHookPosthookWrites|TestAnAgentEvent|TestAHookNever|TestNothingIsTracked"
           ./internal/installers/ ./internal/ingest/
 
       # The command as a user runs it. This is where install.ps1 is run for

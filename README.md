@@ -284,7 +284,7 @@ Filters (date range, agent, model, repo, outcome) live in the URL and apply to e
 | `~/.posthook/worker.lock` / `worker.log` | The background worker's lock (one worker at a time) and its log. |
 | `~/.posthook/sync.log` | Output of the background sync daemon (`posthook service`). |
 | `~/.posthook/sync-service` / `sync.lock` | Windows only. The first is there while the background sync service is installed, and names the binary to run. The second is the running sync loop's lock (one loop at a time), with its process id. |
-| `~/.posthook/tracked-hooks` | The `post-commit` hooks posthook put into repositories (`posthook track`, or by itself on Windows), one path a line, so that `posthook uninstall` finds each again even when the working tree it was installed through is gone. Never synced. |
+| `~/.posthook/tracked-hooks` | The `post-commit` hooks posthook put into repositories (`posthook track`, or by itself on Windows), one path a line, so that `posthook uninstall` finds each again even when the working tree it was installed through is gone. A listed hook that someone has since added lines to is left in place and named. Never synced. |
 | `~/.posthook/dash/` | Staged dashboard build, spawned by `posthook dash`. |
 | `~/.posthook/dash.pid` / `dash.log` | PID + logs of the background dashboard server. |
 | `~/.local/bin/git` | The shadow symlink → `~/.local/bin/posthook`. |
