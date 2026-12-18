@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -463,9 +464,13 @@ func (p uninstallPlan) execute() error {
 	case preserve:
 		step("left in place at %s so the hand-off can be retried", tildify(p.binary))
 	default:
-		if err := os.Remove(p.binary); err != nil {
+		afterExit, err := removeOwnBinary(p.binary)
+		switch {
+		case err != nil:
 			problem("binary", err)
-		} else {
+		case afterExit:
+			step("%s goes a moment after this command ends (Windows cannot delete a program while it runs)", tildify(p.binary))
+		default:
 			step("removed %s", tildify(p.binary))
 		}
 	}
@@ -501,20 +506,44 @@ func (p uninstallPlan) execute() error {
 		return fmt.Errorf("uninstall stopped short: %s", strings.Join(problems, ", "))
 	}
 
-	fmt.Println("Done. Three things to know:")
-	fmt.Println("  - Open a new shell (or run `hash -r`): the shell may still have the old git path cached.")
-	fmt.Println("  - Restart any Claude Code / Cursor / Codex / Copilot / Pi session that is running: they loaded the hooks")
-	fmt.Println("    at startup and will report a failed hook until restarted.")
-	fmt.Println("  - If you added ~/.local/bin to PATH in your shell rc, that line was left alone — it is a")
-	fmt.Println("    standard directory other tools use too.")
-	if p.keepData {
-		fmt.Println("  - ~/.posthook/posthook.db and config.json were kept; a later install picks them up.")
+	notes := closingNotes(runtime.GOOS, p.binary, p.keepData)
+	fmt.Printf("Done. %s things to know:\n", [...]string{"No", "One", "Two", "Three", "Four"}[len(notes)])
+	for _, note := range notes {
+		fmt.Println("  - " + note)
 	}
 
 	if len(problems) > 0 {
 		return fmt.Errorf("uninstall finished with %d problem(s): %s", len(problems), strings.Join(problems, ", "))
 	}
 	return nil
+}
+
+// closingNotes is what is left for the user to know or do once posthook is
+// gone, for the system it was installed on. binary is the path of the binary
+// that was removed, or "" when it was left in place.
+func closingNotes(goos, binary string, keepData bool) []string {
+	var notes []string
+	// The git shadow, which a shell may have remembered, exists off Windows only.
+	if goos != "windows" {
+		notes = append(notes, "Open a new shell (or run `hash -r`): the shell may still have the old git path cached.")
+	}
+	notes = append(notes, "Restart any Claude Code / Cursor / Codex / Copilot / Pi session that is running: they loaded the hooks\n"+
+		"    at startup and will report a failed hook until restarted.")
+	if goos == "windows" {
+		folder := "the folder posthook was installed in"
+		if binary != "" {
+			folder = tildify(filepath.Dir(binary))
+		}
+		notes = append(notes, "If the installer added "+folder+" to your user PATH, that entry was left alone:\n"+
+			"    other tools install into the same folder.")
+	} else {
+		notes = append(notes, "If you added ~/.local/bin to PATH in your shell rc, that line was left alone — it is a\n"+
+			"    standard directory other tools use too.")
+	}
+	if keepData {
+		notes = append(notes, "~/.posthook/posthook.db and config.json were kept; a later install picks them up.")
+	}
+	return notes
 }
 
 // sweepRepos removes posthook's per-repo traces from every root: the
@@ -612,10 +641,16 @@ func deletableBinary() string {
 	if real, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = real
 	}
-	if strings.HasPrefix(exe, os.TempDir()) || strings.Contains(exe, "go-build") {
+	if scratchBuild(exe, os.TempDir()) {
 		return ""
 	}
 	return exe
+}
+
+// scratchBuild reports whether exe is a `go run` / `go build` scratch binary,
+// which lives under the temporary folder and is not an install.
+func scratchBuild(exe, tempDir string) bool {
+	return (tempDir != "" && strings.HasPrefix(exe, tempDir)) || strings.Contains(exe, "go-build")
 }
 
 // removeAllExcept deletes every entry in dir except the named ones.
