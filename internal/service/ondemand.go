@@ -352,14 +352,16 @@ func installOnDemand() error {
 	}
 }
 
-// Reload replaces the running sync loop, so that the service follows
-// settings that were just changed with those of whoever changed them. The
-// loop reads config.json again before every flush, but its environment is
-// the one it was started with, and an override in it (the installer sets
-// POSTHOOK_CLOUD_SYNC_MODE for an organisation on metadata_only) would keep
-// deciding. It does nothing where launchd or systemd run the loop, where no
-// service is installed, and where no loop is running: the next one starts
-// with the settings as they are then.
+// Reload replaces the running sync loop with one that has the environment
+// of the caller. The loop reads config.json again before every flush, but
+// its environment is the one it was started with, and an override in it (the
+// installer sets POSTHOOK_CLOUD_SYNC_MODE for an organisation on
+// metadata_only) goes on deciding. Since the new loop may lack a restriction
+// the old one had in its environment, this is only for a caller that was
+// asked to widen: `posthook sync --set-sync-mode full`. It does nothing
+// where launchd or systemd run the loop, where no service is installed, and
+// where no loop is running: the next one starts with the settings as they
+// are then.
 func Reload() error {
 	if !OnDemand() {
 		return nil

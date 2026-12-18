@@ -324,6 +324,15 @@ func TestSettingTheSyncModeReachesTheRunningService(t *testing.T) {
 	if got := loopPID(t, posthook); got != first {
 		t.Errorf("setting the mode the machine already has replaced the loop (pid %d, now %d)", first, got)
 	}
+	// Nor does any other setting: a loop that is replaced gets the
+	// environment of whoever replaced it, and may lose a restriction it had.
+	// The loop reads the file again before its next flush.
+	if out, code := posthook("sync", "--set-token", "test-key-2"); code != 0 {
+		t.Fatalf("`posthook sync --set-token` exited with %d:\n%s", code, out)
+	}
+	if got := loopPID(t, posthook); got != first {
+		t.Errorf("changing the token replaced the loop (pid %d, now %d)", first, got)
+	}
 
 	// Blank is not a mode, and must not be read as the default, full.
 	if out, code := posthook("sync", "--set-sync-mode", "  "); code == 0 {

@@ -544,12 +544,12 @@ func TestWindowsInstaller(t *testing.T) {
 				"POSTHOOK_CLOUD_ENDPOINT="+server.URL+"/cloud")
 			return run(t, env, windowsPowerShell, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file)
 		}
-		fill := func(script, url, email, metadataOnly string) string {
+		fill := func(script, url, email, syncMode string) string {
 			for old, new := range map[string]string{
 				"https://raw.githubusercontent.com/Bilanc/posthook/main/install.ps1": url,
-				"$EngineerEmail = ''":     "$EngineerEmail = '" + email + "'",
-				"$MetadataOnly  = $false": "$MetadataOnly  = " + metadataOnly,
-				"<team-key>":              "test-key",
+				"$EngineerEmail = ''": "$EngineerEmail = '" + email + "'",
+				"$SyncMode      = ''": "$SyncMode      = '" + syncMode + "'",
+				"<team-key>":          "test-key",
 			} {
 				if !strings.Contains(script, old) {
 					t.Fatalf("the rollout script has no %q to fill in", old)
@@ -569,7 +569,7 @@ func TestWindowsInstaller(t *testing.T) {
 					run(t, env, exe, "service", "uninstall")
 				}
 			})
-			out, code := rollout(t, home, fill(rolloutScript, scriptURL, "mdm@example.com", "$true"))
+			out, code := rollout(t, home, fill(rolloutScript, scriptURL, "mdm@example.com", "metadata_only"))
 			t.Logf("rollout script output:\n%s", out)
 			if code != 0 {
 				t.Fatalf("the rollout script exited with %d", code)
@@ -593,12 +593,30 @@ func TestWindowsInstaller(t *testing.T) {
 			// No email given: the script asks Windows for the account's
 			// sign-in name, which this machine may not have. That must not
 			// be what decides the exit code.
-			out, code := rollout(t, home, fill(rolloutScript, server.URL+"/no-such-installer.ps1", "", "$false"))
+			out, code := rollout(t, home, fill(rolloutScript, server.URL+"/no-such-installer.ps1", "", "full"))
 			t.Logf("rollout script output:\n%s", out)
 			if code == 0 {
 				t.Errorf("the rollout script exited with 0 though the installer could not be downloaded")
 			}
 			assertNothingInstalled(t, home)
+		})
+
+		// Windows has no install link that carries the organisation's sync
+		// mode, so the script has to be told. Left as it comes, it must not
+		// install a machine that would send its first batch in full.
+		t.Run("with no sync mode filled in it installs nothing", func(t *testing.T) {
+			for _, mode := range []string{"", "metadata"} {
+				home := scratchHome(t)
+				out, code := rollout(t, home, fill(rolloutScript, scriptURL, "mdm@example.com", mode))
+				t.Logf("rollout script output with $SyncMode = %q:\n%s", mode, out)
+				if code == 0 {
+					t.Errorf("the rollout script exited with 0 with $SyncMode = %q", mode)
+				}
+				if !strings.Contains(out, "$SyncMode") {
+					t.Errorf("the rollout script does not say that $SyncMode has to be set:\n%s", out)
+				}
+				assertNothingInstalled(t, home)
+			}
 		})
 	})
 }
@@ -607,8 +625,13 @@ func TestWindowsInstaller(t *testing.T) {
 // Windows (Bilanc/docs, posthook/mdm-deployment.mdx, the Windows tab). Keep
 // the two the same: this is the only place it is run.
 const rolloutScript = `$TeamKey       = '<team-key>'
-$EngineerEmail = ''       # leave empty to use the signed-in account's UPN
-$MetadataOnly  = $false   # $true if your organisation chose Metadata only
+$SyncMode      = ''   # 'full' or 'metadata_only': your organisation's choice under Data sent to Bilanc
+$EngineerEmail = ''   # leave empty to use the signed-in account's UPN
+
+if ($SyncMode -ne 'full' -and $SyncMode -ne 'metadata_only') {
+    Write-Output 'Set $SyncMode to full or metadata_only before running this script. Nothing was installed.'
+    exit 1
+}
 
 if (-not $EngineerEmail) {
     $upn = whoami /upn 2>$null
@@ -616,8 +639,11 @@ if (-not $EngineerEmail) {
 }
 
 $env:POSTHOOK_API_KEY = $TeamKey
+$env:POSTHOOK_CLOUD_SYNC_MODE = $SyncMode
 if ($EngineerEmail) { $env:POSTHOOK_ENGINEER_EMAIL = $EngineerEmail }
-if ($MetadataOnly)  { $env:POSTHOOK_CLOUD_SYNC_MODE = 'metadata_only' }
+
+# Windows PowerShell on an older Windows 10 does not offer TLS 1.2 by itself, and GitHub accepts nothing older.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # Download first, then run, so a failed download fails the script.
 try {

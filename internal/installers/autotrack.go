@@ -154,23 +154,59 @@ func TrackRepo(repoPath, binaryPath string) (TrackState, error) {
 	}
 	// Created only if it is not there: a hook that appeared since the look
 	// above is someone's, and stays.
-	f, err := os.OpenFile(hookPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	err := createHook(hookPath, hookScript(binaryPath))
 	if errors.Is(err, os.ErrExist) {
 		return RepoTrackState(repoPath), nil
 	}
 	if err != nil {
 		return state, err
 	}
-	_, err = f.WriteString(hookScript(binaryPath))
+	recordTrackedHook(hookPath)
+	return TrackInstalled, nil
+}
+
+// createHook makes a hook file that is not there yet, and never touches one
+// that is (the error is then os.ErrExist). The file appears with all of its
+// content or not at all: it is written under another name and then given
+// this one with a hard link, which is made only where the name is free. A
+// worker that is ended half way (Windows ends it with the session) therefore
+// cannot leave an empty post-commit behind, which would look like a hook
+// someone put there and keep the repository from being tracked for good.
+func createHook(hookPath, content string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(hookPath), ".post-commit.posthook-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	_, err = tmp.WriteString(content)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Chmod(tmpPath, 0o755)
+	}
+	if err != nil {
+		return err
+	}
+	err = os.Link(tmpPath, hookPath)
+	if err == nil || errors.Is(err, os.ErrExist) {
+		return err
+	}
+	// No hard links on this file system (FAT, some network shares): take
+	// the name first, then fill it.
+	f, err := os.OpenFile(hookPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(content)
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		_ = os.Remove(hookPath)
-		return state, err
 	}
-	recordTrackedHook(hookPath)
-	return TrackInstalled, nil
+	return err
 }
 
 // trackedHooksPath lists the post-commit hooks posthook put into

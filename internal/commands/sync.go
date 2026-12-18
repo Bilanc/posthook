@@ -244,6 +244,13 @@ func runSyncLoop(asService bool) error {
 	}
 }
 
+// storedModeIsFull reports whether the sync mode in a config.json is full,
+// which is also what an absent one means. A value that is no mode is not.
+func storedModeIsFull(c config.CloudConfig) bool {
+	mode, err := config.NormalizeSyncMode(c.SyncMode)
+	return err == nil && mode == config.SyncModeFull
+}
+
 // syncLoopState is what the daemon carries from one tick to the next. Config
 // is re-read from disk on every tick so `posthook sync --set-*` takes effect
 // without a restart — which means a server-reported metadata-only policy has
@@ -533,10 +540,16 @@ func runSyncConfigure(endpoint, token, enabled, syncMode string) error {
 	if err := config.Save(disk); err != nil {
 		return err
 	}
-	// Where posthook runs the sync loop itself (Windows), a loop that is
-	// running is replaced, so that it follows what was just set. Elsewhere
-	// the daemon reads the file again before its next flush.
-	if disk.Cloud != before {
+	// The sync loop reads the file again before every flush, so what was
+	// just set reaches it by itself, with one exception. Where posthook runs
+	// the loop itself (Windows) the loop keeps the environment it was
+	// started with, the installer starts it with POSTHOOK_CLOUD_SYNC_MODE
+	// set for an organisation on metadata_only, and that variable goes on
+	// deciding whatever the file says. So a loop is replaced when the stored
+	// mode was just widened to full, and for nothing else: as with a policy
+	// the server reported (syncLoopState), a token, endpoint or on/off edit
+	// never lifts a restriction the running loop has.
+	if syncMode == config.SyncModeFull && !storedModeIsFull(before) {
 		if err := service.Reload(); err != nil {
 			logx.Warnf("could not restart the background sync service: %v — restart it with: posthook service restart", err)
 		}

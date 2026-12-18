@@ -1,6 +1,7 @@
 package installers
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -370,5 +371,44 @@ func TestAHookWrittenThroughAWorktreeIsFoundAgainOnceTheWorktreeIsGone(t *testin
 	}
 	if got := readFile(t, hookOf(other)); got != theirs {
 		t.Errorf("a hook that is not posthook's was removed or changed:\n%s", got)
+	}
+}
+
+// The hook is put in place with its whole content in one step, and only
+// where the name is free. A worker that is ended half way cannot leave an
+// empty post-commit behind, which would count as someone's hook from then on.
+func TestCreateHookWritesTheWholeFileOrLeavesWhatIsThere(t *testing.T) {
+	dir := t.TempDir()
+	hookPath := filepath.Join(dir, "post-commit")
+
+	if err := createHook(hookPath, "#!/bin/sh\necho one\n"); err != nil {
+		t.Fatalf("createHook: %v", err)
+	}
+	if data, _ := os.ReadFile(hookPath); string(data) != "#!/bin/sh\necho one\n" {
+		t.Fatalf("the hook holds %q", data)
+	}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(hookPath); err != nil || info.Mode().Perm()&0o100 == 0 {
+			t.Errorf("the hook is not executable: %v, %v", info, err)
+		}
+	}
+
+	// A second one never replaces the first.
+	if err := createHook(hookPath, "#!/bin/sh\necho two\n"); !errors.Is(err, os.ErrExist) {
+		t.Errorf("createHook over a file that is there: %v, want os.ErrExist", err)
+	}
+	if data, _ := os.ReadFile(hookPath); string(data) != "#!/bin/sh\necho one\n" {
+		t.Errorf("the hook that was there now holds %q", data)
+	}
+
+	// Nothing but the hook is left in the directory.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "post-commit" {
+			t.Errorf("createHook left %s behind", entry.Name())
+		}
 	}
 }
