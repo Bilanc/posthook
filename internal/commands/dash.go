@@ -108,8 +108,8 @@ func ensureDashRunning(cfg dashConfig) (dashStatus, error) {
 	// Need the staged standalone build and a database to read.
 	if _, err := os.Stat(paths.DashServer()); err != nil {
 		return dashStarted, fmt.Errorf(
-			"dashboard bundle not found at %s\n  Re-run the installer to download it (curl -fsSL https://raw.githubusercontent.com/Bilanc/posthook/main/install.sh | sh),\n  or build it from source: cd dash && npm ci && npm run build",
-			paths.DashServer())
+			"dashboard bundle not found at %s\n  Re-run the installer to download it (%s),\n  or build it from source: cd dash && npm ci && npm run build",
+			paths.DashServer(), installCommand())
 	}
 	if _, err := os.Stat(paths.DBPath()); err != nil {
 		return dashStarted, fmt.Errorf(
@@ -163,7 +163,7 @@ func autostartDashboard() {
 	// Treat "not built" / "no Node" as expected on a CLI-only install — inform,
 	// don't warn, and don't attempt a start that would error.
 	if _, err := os.Stat(paths.DashServer()); err != nil {
-		logx.Info("  dashboard bundle not present; skipping auto-start (re-run install.sh to fetch it)")
+		logx.Info("  dashboard bundle not present; skipping auto-start (re-run the installer to fetch it)")
 		return
 	}
 	node, err := exec.LookPath("node")

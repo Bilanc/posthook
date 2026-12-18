@@ -1,0 +1,654 @@
+//go:build windows
+
+package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/windows/registry"
+)
+
+// The Windows installer, from the first line to the last, the way a user
+// runs it: PowerShell fetches install.ps1 and the release files over HTTP and
+// installs into a home folder. Here the release is two posthook builds made
+// by this test, the server is the test's own, and the home is a scratch
+// folder. Then `posthook update` to the second build while the first is
+// still running, and `posthook uninstall` while the second is.
+//
+// Nothing outside the scratch home is touched, with two exceptions that only
+// run on a GitHub Actions runner, a machine that is thrown away afterwards:
+// the user PATH in the registry, and a team install, which asks for a
+// background service.
+func TestWindowsInstaller(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the binary twice")
+	}
+	windowsPowerShell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	if _, err := os.Stat(windowsPowerShell); err != nil {
+		t.Skipf("no Windows PowerShell at %s", windowsPowerShell)
+	}
+	onThrowawayMachine := os.Getenv("GITHUB_ACTIONS") == "true"
+
+	script, err := os.ReadFile("../../install.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The release: what GoReleaser attaches, for two versions.
+	dist := t.TempDir()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/install.ps1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write(script)
+	})
+	mux.Handle("/", http.FileServer(http.Dir(dist)))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	scriptURL := server.URL + "/install.ps1"
+
+	var sums, wrongSums strings.Builder
+	for _, version := range []string{"0.0.1", "0.0.2"} {
+		exe := filepath.Join(t.TempDir(), "posthook.exe")
+		ldflags := "-X github.com/bilanc/posthook/internal/commands.version=" + version +
+			" -X github.com/bilanc/posthook/internal/commands.windowsInstallScriptURL=" + scriptURL
+		if out, err := exec.Command("go", "build", "-ldflags", ldflags, "-o", exe, ".").CombinedOutput(); err != nil {
+			t.Fatalf("go build: %v: %s", err, out)
+		}
+		binary, err := os.ReadFile(exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The same build under both names, so the test does not depend on
+		// which of the two this machine is.
+		for _, arch := range []string{"amd64", "arm64"} {
+			name := "posthook_" + version + "_windows_" + arch + ".zip"
+			archive := zipOf(t, map[string][]byte{"posthook.exe": binary, "README.md": []byte("posthook\n")})
+			writeFile(t, filepath.Join(dist, name), archive)
+			fmt.Fprintf(&sums, "%s  %s\n", sha256Hex(archive), name)
+			// A release whose checksums file does not match its archives.
+			writeFile(t, filepath.Join(dist, "tampered", name), archive)
+			fmt.Fprintf(&wrongSums, "%s  %s\n", strings.Repeat("0", 64), name)
+		}
+	}
+	writeFile(t, filepath.Join(dist, "checksums.txt"), []byte(sums.String()))
+	writeFile(t, filepath.Join(dist, "tampered", "checksums.txt"), []byte(wrongSums.String()))
+	// The dashboard bundle is laid out as release.yml makes it: tar -C stage .
+	writeFile(t, filepath.Join(dist, "posthook-dash.tar.gz"), tarGzOf(t, map[string][]byte{
+		"./server.js":             []byte("// stand-in for the dashboard server\n"),
+		"./.next/static/chunk.js": []byte("// stand-in\n"),
+	}))
+	// A release from before there were Windows builds.
+	writeFile(t, filepath.Join(dist, "no-windows-build", "checksums.txt"), []byte("\n"))
+
+	// install runs the installer in shell, as its header says to for an
+	// unattended run, and returns what it printed and its exit code.
+	install := func(t *testing.T, shell string, shellArgs []string, home string, env ...string) (string, int) {
+		t.Helper()
+		args := append([]string{"-NoLogo", "-NoProfile"}, shellArgs...)
+		args = append(args, "-Command",
+			"$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 1; irm '"+scriptURL+"' | iex; exit $LASTEXITCODE")
+		return run(t, installEnv(home, env...), shell, args...)
+	}
+	// Restricted is the execution policy of a Windows machine nobody has
+	// configured: no script file may run. The installer has to work under it.
+	restricted := []string{"-ExecutionPolicy", "Restricted"}
+	release := "POSTHOOK_RELEASE_BASE_URL=" + server.URL
+
+	t.Run("install, update while running, uninstall", func(t *testing.T) {
+		home := scratchHome(t)
+		binDir := filepath.Join(home, ".local", "bin")
+		exe := filepath.Join(binDir, "posthook.exe")
+		settings := filepath.Join(home, ".claude", "settings.json")
+		env := installEnv(home)
+
+		out, code := install(t, windowsPowerShell, restricted, home, release, "POSTHOOK_VERSION=0.0.1", "POSTHOOK_NO_MODIFY_PATH=1")
+		// With -v this is the only place the output a Windows user sees can
+		// be read from a machine that is not one.
+		t.Logf("installer output:\n%s", out)
+		if code != 0 {
+			t.Fatalf("the installer exited with %d", code)
+		}
+		if _, err := os.Stat(exe); err != nil {
+			t.Fatalf("the installer reported success and left no binary: %v\n%s", err, out)
+		}
+		if got, _ := run(t, env, exe, "version"); !strings.Contains(got, "posthook 0.0.1 ") {
+			t.Fatalf("installed posthook reports %q, want version 0.0.1\ninstaller output:\n%s", got, out)
+		}
+		if !strings.Contains(out, "is not on your PATH") {
+			t.Errorf("told to leave PATH alone, the installer did not say posthook is not on it:\n%s", out)
+		}
+		if data, err := os.ReadFile(settings); err != nil || !strings.Contains(strings.ToLower(string(data)), "posthook.exe") {
+			t.Errorf("Claude Code's settings do not call posthook.exe (%v):\n%s\ninstaller output:\n%s", err, data, out)
+		}
+		for _, path := range []string{
+			filepath.Join(home, ".posthook", "posthook.db"),
+			filepath.Join(home, ".posthook", "dash", "server.js"),
+			filepath.Join(home, ".posthook", "dash", ".next", "static", "chunk.js"),
+		} {
+			if _, err := os.Stat(path); err != nil {
+				t.Errorf("after the install: %v\ninstaller output:\n%s", err, out)
+			}
+		}
+
+		// A copy the user made by hand, with a name close to the ones posthook
+		// gives a binary it moved aside. It is theirs: neither the update nor
+		// the uninstall may delete it.
+		backup := "posthook.exe.old-manual"
+		writeFile(t, filepath.Join(binDir, backup), []byte("the user's own copy"))
+
+		// Something of posthook's has to be running while the binary under it
+		// is replaced. On a real machine that is the spool worker: a hook
+		// starts it, and it stays for two minutes after the last event.
+		// (A hook command would not do. It ends itself after three seconds,
+		// whatever its input does.)
+		old := startWorker(t, exe, env, home)
+
+		out, code = run(t, installEnv(home, release, "POSTHOOK_NO_MODIFY_PATH=1"), exe, "update", "--version", "0.0.2")
+		t.Logf("update output:\n%s", out)
+		if code != 0 {
+			t.Fatalf("`posthook update` exited with %d", code)
+		}
+		if got, _ := run(t, env, exe, "version"); !strings.Contains(got, "posthook 0.0.2 ") {
+			t.Fatalf("after the update posthook reports %q, want version 0.0.2\nupdate output:\n%s", got, out)
+		}
+		if !old.running() {
+			t.Errorf("the update ended the worker that was running (%v)", old.err)
+		}
+		// The worker still runs the 0.0.1 binary, so Windows cannot have
+		// deleted it: it is there under the name it was moved aside to. If it
+		// is not, this test is no longer replacing a binary that is in use.
+		if aside := filesStarting(binDir, "posthook.exe.old-", backup); len(aside) == 0 {
+			t.Errorf("a worker runs the old binary, and the update left no binary moved aside")
+		}
+		// The worker ends, and what the update left behind to delete the old
+		// binary gets to do it.
+		old.stop()
+		if left := waitUntilGone(binDir, "posthook.exe.old-", 45*time.Second, backup); len(left) > 0 {
+			t.Errorf("binaries moved aside by the update are still there: %v", left)
+		}
+		if _, err := os.Stat(filepath.Join(binDir, backup)); err != nil {
+			t.Errorf("the update deleted a file of the user's that posthook did not make: %v", err)
+		}
+
+		// An uninstall on a machine where an agent was used a moment ago: a
+		// worker is running, from the binary that is about to be removed and
+		// with the database open that is about to be deleted.
+		current := startWorker(t, exe, env, home)
+		out, code = run(t, env, exe, "uninstall", "--yes")
+		t.Logf("uninstall output:\n%s", out)
+		if code != 0 {
+			t.Errorf("`posthook uninstall --yes` exited with %d", code)
+		}
+		if !current.endsWithin(15 * time.Second) {
+			t.Errorf("the uninstall left the worker running")
+		}
+		if left := waitUntilGone(binDir, "posthook.exe", 45*time.Second, backup); len(left) > 0 {
+			t.Errorf("after the uninstall the binary is still there: %v\nuninstall output:\n%s", left, out)
+		}
+		if _, err := os.Stat(filepath.Join(binDir, backup)); err != nil {
+			t.Errorf("the uninstall deleted a file of the user's that posthook did not make: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".posthook")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("after the uninstall %s is still there (%v)\nuninstall output:\n%s", filepath.Join(home, ".posthook"), err, out)
+		}
+		// (Not just "posthook": the scratch home has that in its name.)
+		if data, _ := os.ReadFile(settings); strings.Contains(strings.ToLower(string(data)), "posthook.exe") {
+			t.Errorf("after the uninstall Claude Code's settings still call posthook.exe:\n%s", data)
+		}
+	})
+
+	t.Run("an update replaces posthook in a folder the user chose", func(t *testing.T) {
+		home := scratchHome(t)
+		custom := filepath.Join(home, "tools", "posthook")
+		exe := filepath.Join(custom, "posthook.exe")
+		out, code := install(t, windowsPowerShell, restricted, home, release,
+			"POSTHOOK_VERSION=0.0.1", "POSTHOOK_NO_MODIFY_PATH=1", "POSTHOOK_INSTALL_DIR="+custom)
+		if code != 0 {
+			t.Fatalf("the installer exited with %d:\n%s", code, out)
+		}
+		if got, _ := run(t, installEnv(home), exe, "version"); !strings.Contains(got, "posthook 0.0.1 ") {
+			t.Fatalf("posthook in the chosen folder reports %q, want version 0.0.1\ninstaller output:\n%s", got, out)
+		}
+
+		// A terminal opened later: POSTHOOK_INSTALL_DIR is no longer set.
+		out, code = run(t, installEnv(home, release, "POSTHOOK_NO_MODIFY_PATH=1"), exe, "update", "--version", "0.0.2")
+		t.Logf("update output:\n%s", out)
+		if code != 0 {
+			t.Fatalf("`posthook update` exited with %d", code)
+		}
+		if got, _ := run(t, installEnv(home), exe, "version"); !strings.Contains(got, "posthook 0.0.2 ") {
+			t.Errorf("after the update the posthook that was run still reports %q, want version 0.0.2", got)
+		}
+		if stray := filepath.Join(home, ".local", "bin", "posthook.exe"); fileExists(stray) {
+			t.Errorf("the update put a second posthook in the default folder: %s", stray)
+		}
+		// The binary the update itself ran from goes a moment after it ends.
+		if left := waitUntilGone(custom, "posthook.exe.old-", 45*time.Second); len(left) > 0 {
+			t.Errorf("binaries moved aside by the update are still there: %v", left)
+		}
+	})
+
+	t.Run("a mirror that is not https is refused", func(t *testing.T) {
+		home := scratchHome(t)
+		out, code := install(t, windowsPowerShell, restricted, home,
+			"POSTHOOK_RELEASE_BASE_URL=http://mirror.example.com/posthook", "POSTHOOK_VERSION=0.0.1", "POSTHOOK_NO_MODIFY_PATH=1")
+		if code != 1 || !strings.Contains(out, "must be an https:// address") {
+			t.Errorf("exit code %d, want 1 and a line that the address must be https:\n%s", code, out)
+		}
+		assertNothingInstalled(t, home)
+	})
+
+	t.Run("PowerShell 7", func(t *testing.T) {
+		pwsh, err := exec.LookPath("pwsh.exe")
+		if err != nil {
+			t.Skip("no PowerShell 7 on this machine")
+		}
+		home := scratchHome(t)
+		out, code := install(t, pwsh, nil, home, release, "POSTHOOK_VERSION=0.0.2", "POSTHOOK_NO_MODIFY_PATH=1")
+		if code != 0 {
+			t.Fatalf("the installer exited with %d:\n%s", code, out)
+		}
+		exe := filepath.Join(home, ".local", "bin", "posthook.exe")
+		if got, _ := run(t, installEnv(home), exe, "version"); !strings.Contains(got, "posthook 0.0.2 ") {
+			t.Errorf("installed posthook reports %q, want version 0.0.2\ninstaller output:\n%s", got, out)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".posthook", "dash", "server.js")); err != nil {
+			t.Errorf("the dashboard bundle was not unpacked: %v\ninstaller output:\n%s", err, out)
+		}
+	})
+
+	t.Run("an archive that does not match its checksum is not installed", func(t *testing.T) {
+		home := scratchHome(t)
+		out, code := install(t, windowsPowerShell, restricted, home,
+			"POSTHOOK_RELEASE_BASE_URL="+server.URL+"/tampered", "POSTHOOK_VERSION=0.0.1", "POSTHOOK_NO_MODIFY_PATH=1")
+		if code != 1 || !strings.Contains(out, "checksum mismatch") {
+			t.Errorf("exit code %d, want 1 and a checksum mismatch:\n%s", code, out)
+		}
+		assertNothingInstalled(t, home)
+	})
+
+	t.Run("a release with no Windows build says so", func(t *testing.T) {
+		home := scratchHome(t)
+		out, code := install(t, windowsPowerShell, restricted, home,
+			"POSTHOOK_RELEASE_BASE_URL="+server.URL+"/no-windows-build", "POSTHOOK_VERSION=0.0.1", "POSTHOOK_NO_MODIFY_PATH=1")
+		if code != 1 || !strings.Contains(out, "has no build for Windows") {
+			t.Errorf("exit code %d, want 1 and a line saying the release has no build for Windows:\n%s", code, out)
+		}
+		assertNothingInstalled(t, home)
+	})
+
+	t.Run("the install folder is added to the user PATH once and nothing else changes", func(t *testing.T) {
+		if !onThrowawayMachine {
+			t.Skip("changes the user PATH in the registry; only on a GitHub Actions runner")
+		}
+		key, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE|registry.SET_VALUE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer key.Close()
+		original, originalType, err := key.GetStringValue("Path")
+		hadPath := err == nil
+		if err != nil && !errors.Is(err, registry.ErrNotExist) {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			switch {
+			case !hadPath:
+				_ = key.DeleteValue("Path")
+			case originalType == registry.EXPAND_SZ:
+				_ = key.SetExpandStringValue("Path", original)
+			default:
+				_ = key.SetStringValue("Path", original)
+			}
+		})
+		// An entry with a variable in it, which must come back as written.
+		before := `%USERPROFILE%\posthook-path-test`
+		if original != "" {
+			before = strings.TrimRight(original, ";") + ";" + before
+		}
+		if err := key.SetExpandStringValue("Path", before); err != nil {
+			t.Fatal(err)
+		}
+
+		home := scratchHome(t)
+		binDir := filepath.Join(home, ".local", "bin")
+		for attempt := 1; attempt <= 2; attempt++ {
+			out, code := install(t, windowsPowerShell, restricted, home, release, "POSTHOOK_VERSION=0.0.1")
+			if code != 0 {
+				t.Fatalf("install %d: the installer exited with %d:\n%s", attempt, code, out)
+			}
+			after, afterType, err := key.GetStringValue("Path")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := before + ";" + binDir; after != want {
+				t.Errorf("install %d: the user PATH is\n  %s\nwant\n  %s\ninstaller output:\n%s", attempt, after, want, out)
+			}
+			if afterType != registry.EXPAND_SZ {
+				t.Errorf("install %d: the user PATH is stored as type %d, want %d (a value with variables)", attempt, afterType, registry.EXPAND_SZ)
+			}
+			if said := strings.Contains(out, "to your user PATH"); said != (attempt == 1) {
+				t.Errorf("install %d: the installer said it added to PATH: %v\n%s", attempt, said, out)
+			}
+		}
+	})
+
+	t.Run("a team install writes the sync settings and the identity", func(t *testing.T) {
+		if !onThrowawayMachine {
+			t.Skip("asks for a background service; only on a GitHub Actions runner")
+		}
+		home := scratchHome(t)
+		exe := filepath.Join(home, ".local", "bin", "posthook.exe")
+		// If a build of posthook can install a service on Windows, take it
+		// out again whatever happens.
+		t.Cleanup(func() {
+			if _, err := os.Stat(exe); err == nil {
+				run(t, installEnv(home), exe, "service", "uninstall")
+			}
+		})
+
+		out, code := install(t, windowsPowerShell, restricted, home, release, "POSTHOOK_VERSION=0.0.2", "POSTHOOK_NO_MODIFY_PATH=1",
+			"POSTHOOK_API_KEY=test-key", "POSTHOOK_CLOUD_ENDPOINT="+server.URL+"/cloud", "POSTHOOK_CLOUD_SYNC_MODE=metadata_only",
+			"POSTHOOK_ENGINEER_EMAIL=dev@example.com", "POSTHOOK_ENGINEER_NAME=Dev Example")
+		if code != 0 {
+			t.Fatalf("the installer exited with %d:\n%s", code, out)
+		}
+		config, err := os.ReadFile(filepath.Join(home, ".posthook", "config.json"))
+		if err != nil {
+			t.Fatalf("no config after a team install: %v\ninstaller output:\n%s", err, out)
+		}
+		for _, want := range []string{server.URL + "/cloud", "test-key", "metadata_only", "dev@example.com"} {
+			if !strings.Contains(string(config), want) {
+				t.Errorf("config.json does not hold %q:\n%s\ninstaller output:\n%s", want, config, out)
+			}
+		}
+	})
+}
+
+// scratchHome is a home folder for one install. It is removed with some
+// patience: a program that has just ended can hold a file a moment longer.
+func scratchHome(t *testing.T) string {
+	t.Helper()
+	home, err := os.MkdirTemp("", "posthook-install-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		var err error
+		for i := 0; i < 20; i++ {
+			if err = os.RemoveAll(home); err == nil {
+				return
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		t.Errorf("something still holds files in the scratch home: %v", err)
+	})
+	// .claude: posthook installs a hook for each agent it finds a folder of.
+	// The other two are where Windows keeps a user's settings and temporary
+	// files, inside the home folder as on a real machine.
+	for _, dir := range []string{".claude", filepath.Join("AppData", "Roaming"), filepath.Join("AppData", "Local", "Temp")} {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return home
+}
+
+// installEnv is this process's environment with home as the home folder, and
+// with nothing left in it that points posthook, git or an agent's folder
+// somewhere else.
+func installEnv(home string, extra ...string) []string {
+	replaced := map[string]bool{
+		"HOME": true, "USERPROFILE": true, "APPDATA": true, "TMP": true, "TEMP": true,
+		"GIT_CONFIG_GLOBAL": true, "XDG_CONFIG_HOME": true, "PI_CODING_AGENT_DIR": true, "COPILOT_HOME": true,
+	}
+	var env []string
+	for _, kv := range os.Environ() {
+		name := strings.ToUpper(strings.SplitN(kv, "=", 2)[0])
+		if replaced[name] || strings.HasPrefix(name, "POSTHOOK_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"HOME="+home,
+		"USERPROFILE="+home,
+		"APPDATA="+filepath.Join(home, "AppData", "Roaming"),
+		// The scratch home is itself in this machine's temporary folder, and
+		// `posthook uninstall` leaves a binary under the temporary folder
+		// alone, taking it for a developer's build. With the temporary
+		// folder inside the home, the installed binary is not under it.
+		"TMP="+filepath.Join(home, "AppData", "Local", "Temp"),
+		"TEMP="+filepath.Join(home, "AppData", "Local", "Temp"),
+		// No dashboard server left running after the test.
+		"POSTHOOK_DASH_AUTOSTART=0",
+	)
+	return append(env, extra...)
+}
+
+// run runs a command to its end and returns what it wrote, to stdout and
+// stderr together, and its exit code. The output goes through a file: a
+// pipe stays open for as long as any program started along the way holds
+// it, and the wait for that would look like the command hanging.
+func run(t *testing.T, env []string, name string, args ...string) (string, int) {
+	t.Helper()
+	log, err := os.CreateTemp("", "posthook-install-test-*.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(log.Name())
+	defer log.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = env
+	cmd.Stdout = log
+	cmd.Stderr = log
+	err = cmd.Run()
+	out, _ := os.ReadFile(log.Name())
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return string(out), 0
+	case errors.As(err, &exit):
+		return string(out), exit.ExitCode()
+	default:
+		t.Fatalf("%s %s: %v\n%s", name, strings.Join(args, " "), err, out)
+		return "", -1
+	}
+}
+
+// worker is a spool worker that this test started.
+type worker struct {
+	cmd    *exec.Cmd
+	exited chan struct{} // closed once the process has ended
+	err    error         // how it ended; read it only after exited is closed
+}
+
+// startWorker starts posthook's spool worker and returns once it is up:
+// when it holds its lock, which is when its process id is in the lock file.
+// --managed takes away the two minutes after which a worker with nothing to
+// do ends itself, so that only this test or posthook ends it. The worker is
+// stopped when the test is over, if it is still running then.
+func startWorker(t *testing.T, exe string, env []string, home string) *worker {
+	t.Helper()
+	cmd := exec.Command(exe, "worker", "--managed")
+	cmd.Env = env
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	w := &worker{cmd: cmd, exited: make(chan struct{})}
+	go func() {
+		w.err = cmd.Wait()
+		close(w.exited)
+	}()
+	t.Cleanup(w.stop)
+
+	lock := filepath.Join(home, ".posthook", "worker.lock")
+	pid := strconv.Itoa(cmd.Process.Pid)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if data, _ := os.ReadFile(lock); strings.TrimSpace(string(data)) == pid {
+			return w
+		}
+		if !w.running() {
+			t.Fatalf("the worker ended as soon as it was started (%v)", w.err)
+		}
+		if time.Now().After(deadline) {
+			data, err := os.ReadFile(lock)
+			t.Fatalf("the worker (pid %s) did not take its lock within 30s; %s holds %q (%v)", pid, lock, data, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (w *worker) running() bool {
+	select {
+	case <-w.exited:
+		return false
+	default:
+		return true
+	}
+}
+
+// endsWithin reports whether the worker has ended, waiting up to wait for it.
+func (w *worker) endsWithin(wait time.Duration) bool {
+	select {
+	case <-w.exited:
+		return true
+	case <-time.After(wait):
+		return false
+	}
+}
+
+// stop ends the worker, if it is still running, and waits for it to be gone.
+func (w *worker) stop() {
+	_ = w.cmd.Process.Kill()
+	<-w.exited
+}
+
+// filesStarting lists the files in dir whose name starts with prefix,
+// whatever the case of the letters, leaving out the ones named in except.
+func filesStarting(dir, prefix string, except ...string) []string {
+	var names []string
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if !strings.HasPrefix(strings.ToLower(e.Name()), prefix) {
+			continue
+		}
+		excepted := false
+		for _, name := range except {
+			excepted = excepted || strings.EqualFold(e.Name(), name)
+		}
+		if !excepted {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// waitUntilGone waits for dir to hold no file whose name starts with prefix,
+// other than the ones named in except, and returns the ones still there when
+// the wait is over.
+func waitUntilGone(dir, prefix string, wait time.Duration, except ...string) []string {
+	deadline := time.Now().Add(wait)
+	for {
+		left := filesStarting(dir, prefix, except...)
+		if len(left) == 0 || time.Now().After(deadline) {
+			return left
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+func assertNothingInstalled(t *testing.T, home string) {
+	t.Helper()
+	for _, path := range []string{
+		filepath.Join(home, ".local", "bin", "posthook.exe"),
+		filepath.Join(home, ".posthook"),
+		filepath.Join(home, ".claude", "settings.json"),
+	} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s exists after an install that failed (%v)", path, err)
+		}
+	}
+}
+
+func writeFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func zipOf(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for name, data := range files {
+		f, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func tarGzOf(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	w := tar.NewWriter(gz)
+	for name, data := range files {
+		if err := w.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: 0o644, Size: int64(len(data))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}

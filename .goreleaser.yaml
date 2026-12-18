@@ -7,12 +7,12 @@
 #
 # The dashboard is NOT built here — it ships as a separate platform-independent
 # `posthook-dash.tar.gz` asset uploaded by the dashboard CI job (Phase 2). The
-# network installer (install.sh) downloads both.
+# network installers (install.sh, and install.ps1 on Windows) download both.
 #
-# Asset names are stable and parsed by install.sh:
-#   posthook_<version>_<os>_<arch>.tar.gz   (version has no leading "v")
-#   os   ∈ {darwin, linux}
-#   arch ∈ {amd64, arm64}
+# Asset names are stable and parsed by the installers:
+#   posthook_<version>_<os>_<arch>.tar.gz   os ∈ {darwin, linux}   (install.sh)
+#   posthook_<version>_windows_<arch>.zip   holds posthook.exe     (install.ps1)
+#   version has no leading "v"; arch ∈ {amd64, arm64}
 # Local check:  goreleaser check  &&  goreleaser release --snapshot --clean
 version: 2
 
@@ -38,6 +38,7 @@ builds:
     goos:
       - darwin
       - linux
+      - windows
     goarch:
       - amd64
       - arm64
@@ -46,6 +47,12 @@ archives:
   - id: posthook
     formats:
       - tar.gz
+    # Windows has no tar it can count on before Windows 10 1803, and
+    # install.ps1 unpacks a zip with what PowerShell itself carries.
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - README.md
