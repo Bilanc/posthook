@@ -24,7 +24,7 @@
 #                             keeps prompts, code and tool output on this machine.
 #   POSTHOOK_ENGINEER_EMAIL   work email to attribute sessions to (skips the prompt)
 #   POSTHOOK_ENGINEER_NAME    display name to go with the email
-#   POSTHOOK_VERSION          pin a release, e.g. 0.8.0 (default: latest)
+#   POSTHOOK_VERSION          pin a release, e.g. 0.8.1 (default: latest)
 #   POSTHOOK_INSTALL_DIR      where to put posthook.exe (default %USERPROFILE%\.local\bin)
 #   POSTHOOK_NO_MODIFY_PATH   set to 1 to leave your user PATH alone
 #   POSTHOOK_RELEASE_BASE_URL fetch the release files from here instead of
@@ -333,7 +333,7 @@
             Save-Url "$base/$asset" $zip
         } catch {
             if (Test-NotFound $_) {
-                throw "posthook $ver has no build for Windows ($asset is not among its release files). Windows builds start with the release after 0.7.0."
+                throw "posthook $ver has no build for Windows ($asset is not among its release files). Windows builds start with 0.8.1."
             }
             throw "could not download $base/$asset : $($_.Exception.Message)"
         }

@@ -64,13 +64,13 @@ posthook dash                   # open the web dashboard (needs Node >=24)
 irm https://raw.githubusercontent.com/Bilanc/posthook/main/install.ps1 | iex
 ```
 
-It works in the Windows PowerShell that comes with Windows 10 and 11 and in PowerShell 7, with the execution policy left as it is. The first release with a Windows build is the one after 0.7.0; for an older release the installer stops and says so.
+It works in the Windows PowerShell that comes with Windows 10 and 11 and in PowerShell 7, with the execution policy left as it is. The first release with a Windows build is 0.8.1; for an older release the installer stops and says so.
 
 **Locked-down machine?** If you can't put `~/.local/bin` ahead of the real git on `PATH`, `init` also writes a global git template (`init.templateDir`) as a fallback. New repos created with `git init` are still tracked; for existing repos in that mode, run `posthook track <path>`.
 
 ### Requirements
 
-- **macOS or Linux**, including Linux inside WSL. The installer downloads a prebuilt, statically-linked binary — no toolchain required. **Native Windows** (x64 and ARM64, Windows 10 1803 or later) has an installer and a release build from the release after 0.7.0, as a preview: its agent hooks work, but there is no git shadow and no background sync service yet. See [Limitations](#limitations).
+- **macOS or Linux**, including Linux inside WSL. The installer downloads a prebuilt, statically-linked binary — no toolchain required. **Native Windows** (x64 and ARM64, Windows 10 1803 or later) has an installer and a release build from 0.8.1, as a preview: its agent hooks work, but there is no git shadow and no background sync service yet. See [Limitations](#limitations).
 - **Node.js 24+** (optional) to run `posthook dash`. The dashboard reads your SQLite file through Node's built-in `node:sqlite`. Without Node, every CLI command still works — you just won't have the web dashboard.
 - Building from source (contributors only) needs **Go 1.23+** — see [Building from source](#building-from-source).
 
@@ -448,7 +448,7 @@ install.ps1                      The same for Windows, in PowerShell
 - **A rename is followed only when the agent's edit is made under the new name.** An edit made under the old name and committed together with the move is recorded under the new name and credited nothing. `posthook blame` of the new name does not show agent lines that were committed under the old one. A commit recorded before 0.7.0 keeps the `{old => new}` path git printed for its rename, and no credit for that file.
 - **`MultiEdit` with identical replacement strings** attributes both edits to the first match.
 - **JetBrains IDEs are covered only for a Windows editor working in a WSL project.** GitHub documents hooks for JetBrains only in a repository's `.github/hooks/`, and posthook writes that file only through `posthook wsl-hooks --repo`.
-- **Native Windows is a preview, not a supported install.** Since 0.7.0 posthook builds for Windows from source, and `posthook init` writes each agent's hook command for the shell that agent runs its hooks in there (Git Bash for Claude Code, PowerShell for Cursor, Codex and Copilot). From the release after 0.7.0 there is a release build and an installer (`install.ps1`), and `posthook update` and `posthook uninstall` work there. There is no git shadow (it is a symlink ahead of git on `PATH`), so commits are captured by the per-repo `post-commit` hook only: the git template, or `posthook track <path>`. There is no background sync service either: a team install writes the sync settings, and `posthook sync --loop` has to be started by hand. `install-shadow`, `uninstall-shadow` and `service install`/`uninstall` say they are not supported there. File paths (drive letters, backslashes) and the reading of shell commands still assume a POSIX machine. For numbers you rely on, install posthook inside WSL for now.
+- **Native Windows is a preview, not a supported install.** Since 0.7.0 posthook builds for Windows from source, and `posthook init` writes each agent's hook command for the shell that agent runs its hooks in there (Git Bash for Claude Code, PowerShell for Cursor, Codex and Copilot). From 0.8.1 there is a release build and an installer (`install.ps1`), and `posthook update` and `posthook uninstall` work there. There is no git shadow (it is a symlink ahead of git on `PATH`), so commits are captured by the per-repo `post-commit` hook only: the git template, or `posthook track <path>`. There is no background sync service either: a team install writes the sync settings, and `posthook sync --loop` has to be started by hand. `install-shadow`, `uninstall-shadow` and `service install`/`uninstall` say they are not supported there. File paths (drive letters, backslashes) and the reading of shell commands still assume a POSIX machine. For numbers you rely on, install posthook inside WSL for now.
 
 ## Building from source
 
