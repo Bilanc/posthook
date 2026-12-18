@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -312,6 +313,121 @@ func TestReloadReplacesTheRunningLoopAndStartsNone(t *testing.T) {
 	}
 }
 
+// With the service installed, the loop that holds the lock is not always the
+// service's: after a sign-in the service's own waits for the first hook, and
+// someone can start `posthook sync --loop` in a terminal before that, with an
+// endpoint of their own in its environment. Reload is what `posthook sync
+// --set-sync-mode full` calls. It replaces the service's loop and leaves that
+// one alone.
+func TestReloadLeavesALoopSomeoneStartedByHand(t *testing.T) {
+	onDemandHome(t)
+
+	if err := Install(); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	waitForLoop(t)
+	if loop, running := readLoop(); !running || !loop.service {
+		t.Fatalf("the loop the service started is not marked as the service's: %+v, running %v", loop, running)
+	}
+	if got := Status(); !strings.HasPrefix(got, "installed and running (pid ") {
+		t.Errorf("status with the service's loop running: %q", got)
+	}
+	// As after a sign-in: installed, and nothing running yet.
+	if err := stopLoop(); err != nil {
+		t.Fatalf("stopLoop: %v", err)
+	}
+
+	byHand := exec.Command(os.Args[0], "sync", "--loop")
+	if err := byHand.Start(); err != nil {
+		t.Fatalf("starting a loop by hand: %v", err)
+	}
+	ended := make(chan struct{})
+	go func() { _ = byHand.Wait(); close(ended) }()
+	t.Cleanup(func() {
+		_ = byHand.Process.Kill()
+		<-ended
+	})
+	if pid := waitForLoop(t); pid != byHand.Process.Pid {
+		t.Fatalf("the loop holding the lock is pid %d, want the one started by hand (%d)", pid, byHand.Process.Pid)
+	}
+	if loop, _ := readLoop(); loop.service {
+		t.Fatalf("a loop started by hand is marked as the service's: %+v", loop)
+	}
+	if got := Status(); !strings.Contains(got, "someone started is running (pid "+strconv.Itoa(byHand.Process.Pid)+")") {
+		t.Errorf("status with a loop started by hand: %q", got)
+	}
+
+	if err := Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	// Time for a loop Reload had started to take the lock.
+	time.Sleep(500 * time.Millisecond)
+	select {
+	case <-ended:
+		t.Fatal("Reload ended the loop someone started by hand")
+	default:
+	}
+	if pid, running := loopHolder(); !running || pid != byHand.Process.Pid {
+		t.Errorf("after Reload the lock is held by pid %d (running %v), want the loop started by hand (%d)", pid, running, byHand.Process.Pid)
+	}
+
+	// The commands that are about the loop still end it: the service's own
+	// cannot run while another holds the lock.
+	if err := Restart(); err != nil {
+		t.Fatalf("Restart: %v", err)
+	}
+	if pid := waitForLoop(t); pid == byHand.Process.Pid {
+		t.Errorf("after `service restart` the loop started by hand (pid %d) still holds the lock", pid)
+	}
+	if loop, _ := readLoop(); !loop.service {
+		t.Errorf("after `service restart` the loop running is not the service's: %+v", loop)
+	}
+}
+
+// What the lock file says about who started the loop is read with the same
+// care as the pid: a loop that was ended leaves its entry behind, and the
+// next loop to take the lock may have been started the other way.
+func TestTheLockFileSaysWhoStartedTheLoopHoldingTheLock(t *testing.T) {
+	onDemandHome(t)
+	if err := os.MkdirAll(filepath.Dir(loopLockPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Left by a loop of the service's that was ended.
+	if err := os.WriteFile(loopLockPath(), []byte("4242 "+serviceLoopWord), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if loop, running := holderToEnd(); running || loop != (heldLoop{}) {
+		t.Fatalf("with an entry left in the lock file and nothing holding the lock, holderToEnd() = %+v, %v", loop, running)
+	}
+
+	release, err := HoldLoop(false)
+	if err != nil {
+		t.Fatalf("HoldLoop: %v", err)
+	}
+	if loop, running := holderToEnd(); !running || loop != (heldLoop{pid: os.Getpid()}) {
+		release()
+		t.Fatalf("holderToEnd() with a loop started by hand = %+v, %v, want this process (%d), not the service's", loop, running, os.Getpid())
+	}
+	release()
+
+	// The service has to be installed for a loop of its own to stay.
+	if err := os.WriteFile(markerPath(), []byte("\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	release, err = HoldLoop(true)
+	if err != nil {
+		t.Fatalf("HoldLoop for the service: %v", err)
+	}
+	if loop, running := holderToEnd(); !running || loop != (heldLoop{pid: os.Getpid(), service: true}) {
+		release()
+		t.Fatalf("holderToEnd() with a loop started for the service = %+v, %v, want this process (%d), the service's", loop, running, os.Getpid())
+	}
+	release()
+	if data, _ := os.ReadFile(loopLockPath()); strings.TrimSpace(string(data)) != "" {
+		t.Errorf("a loop that ended by itself left %q in the lock file", data)
+	}
+}
+
 // The lock file outlives the loop that wrote it: a loop that is ended has no
 // chance to clear it. The pid in it then belongs to nothing, or by now to
 // some other program, and it is the pid `service uninstall` and `posthook
@@ -327,8 +443,8 @@ func TestThePidInTheLockFileIsOnlyEverTheLoopHoldingTheLock(t *testing.T) {
 	if err := os.WriteFile(loopLockPath(), []byte(stale), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if pid, running := holderToEnd(); running || pid != 0 {
-		t.Fatalf("with a pid left in the lock file and nothing holding the lock, holderToEnd() = %d, %v", pid, running)
+	if loop, running := holderToEnd(); running || loop.pid != 0 {
+		t.Fatalf("with a pid left in the lock file and nothing holding the lock, holderToEnd() = %+v, %v", loop, running)
 	}
 	if got := LoopPIDs(); len(got) != 0 {
 		t.Fatalf("LoopPIDs() = %v from a lock file nobody holds", got)
@@ -342,9 +458,9 @@ func TestThePidInTheLockFileIsOnlyEverTheLoopHoldingTheLock(t *testing.T) {
 		release()
 		t.Fatalf("the lock file holds %q once a loop has the lock, want this process (%d)", data, os.Getpid())
 	}
-	if pid, running := holderToEnd(); !running || pid != os.Getpid() {
+	if loop, running := holderToEnd(); !running || loop.pid != os.Getpid() {
 		release()
-		t.Fatalf("holderToEnd() = %d, %v, want this process (%d) running", pid, running, os.Getpid())
+		t.Fatalf("holderToEnd() = %+v, %v, want this process (%d) running", loop, running, os.Getpid())
 	}
 	release()
 	if data, _ := os.ReadFile(loopLockPath()); strings.TrimSpace(string(data)) != "" {

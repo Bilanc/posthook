@@ -83,6 +83,20 @@ const loopStopWait = 10 * time.Second
 // in the instant after it takes the lock.
 const pidSettleWait = 25 * time.Millisecond
 
+// serviceLoopWord follows the pid in the lock file of a loop that posthook
+// started for the service (heldLoop.service).
+const serviceLoopWord = "service"
+
+// heldLoop is what the lock file says about the loop that holds the lock.
+type heldLoop struct {
+	// pid is 0 when the loop did not record one.
+	pid int
+	// service says posthook started the loop for the service (startLoop). A
+	// loop without it is one someone started by typing `posthook sync --loop`:
+	// theirs, in their terminal, with the variables they gave it.
+	service bool
+}
+
 // holdAttempts and holdRetryWait are how often and how far apart a starting
 // loop tries for the lock before it concludes that another loop has it.
 const (
@@ -130,9 +144,14 @@ func HoldLoop(asService bool) (release func(), err error) {
 	// The pid first, before anything else: the file may still hold the pid
 	// of a loop that was ended without a chance to clear it (a sign-out, a
 	// stop), and from here on whoever sees the lock held reads the file to
-	// learn which process to end.
+	// learn which process to end. A loop started for the service says so
+	// after its pid, in the same write: Reload replaces only such a loop.
+	entry := strconv.Itoa(os.Getpid())
+	if asService {
+		entry += " " + serviceLoopWord
+	}
 	_ = f.Truncate(0)
-	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
+	_, _ = f.WriteAt([]byte(entry), 0)
 	release = func() {
 		_ = f.Truncate(0)
 		_ = filelock.Unlock(f)
@@ -151,41 +170,52 @@ func HoldLoop(asService bool) (release func(), err error) {
 // loopHolder reports whether a sync loop holds the lock, and its pid (0 when
 // it did not record one). It never creates the lock file.
 func loopHolder() (pid int, running bool) {
+	loop, running := readLoop()
+	return loop.pid, running
+}
+
+// readLoop reports whether a sync loop holds the lock, and what the lock
+// file says about it. It never creates the lock file.
+func readLoop() (loop heldLoop, running bool) {
 	f, err := os.OpenFile(loopLockPath(), os.O_RDWR, 0)
 	if err != nil {
-		return 0, false
+		return heldLoop{}, false
 	}
 	defer f.Close()
 	if err := filelock.TryLock(f); err == nil {
 		_ = filelock.Unlock(f)
-		return 0, false
+		return heldLoop{}, false
 	}
-	// The pid is only as good as the lock: it is read while the lock is
+	// The file is only as good as the lock: it is read while the lock is
 	// held, so the process that wrote it is the one still running.
-	buf := make([]byte, 32)
+	buf := make([]byte, 64)
 	n, _ := f.ReadAt(buf, 0)
-	pid, _ = strconv.Atoi(strings.TrimSpace(string(buf[:n])))
-	if pid < 0 {
-		pid = 0
+	fields := strings.Fields(string(buf[:n]))
+	if len(fields) > 0 {
+		if pid, err := strconv.Atoi(fields[0]); err == nil && pid > 0 {
+			loop.pid = pid
+		}
 	}
-	return pid, true
+	loop.service = loop.pid > 0 && len(fields) > 1 && fields[1] == serviceLoopWord
+	return loop, true
 }
 
-// holderToEnd is loopHolder for a caller that is about to end the process
-// it names. A loop writes its pid as soon as it has the lock, but for that
-// instant the file can still hold the pid of an earlier loop, which by now
-// may belong to any program. So the pid counts only when two looks, a moment
-// apart, find the lock held and the same pid.
-func holderToEnd() (pid int, running bool) {
+// holderToEnd is readLoop for a caller that is about to end the process it
+// names. A loop writes its entry as soon as it has the lock, but for that
+// instant the file can still hold the entry of an earlier loop, whose pid by
+// now may belong to any program. So the entry counts only when two looks, a
+// moment apart, find the lock held and the same entry: the same pid, started
+// the same way.
+func holderToEnd() (loop heldLoop, running bool) {
 	for attempt := 0; attempt < 5; attempt++ {
-		first, running := loopHolder()
+		first, running := readLoop()
 		if !running {
-			return 0, false
+			return heldLoop{}, false
 		}
 		time.Sleep(pidSettleWait)
-		second, running := loopHolder()
+		second, running := readLoop()
 		if !running {
-			return 0, false
+			return heldLoop{}, false
 		}
 		if first == second {
 			return second, true
@@ -193,7 +223,7 @@ func holderToEnd() (pid int, running bool) {
 	}
 	// A different loop at every look: something is starting and ending them
 	// faster than this can follow. Running, and nobody to name.
-	return 0, true
+	return heldLoop{}, true
 }
 
 // LoopPIDs is the running sync loop, where posthook supervises it itself:
@@ -203,8 +233,8 @@ func LoopPIDs() []int {
 	if !OnDemand() {
 		return nil
 	}
-	if pid, running := holderToEnd(); running && pid > 0 {
-		return []int{pid}
+	if loop, running := holderToEnd(); running && loop.pid > 0 {
+		return []int{loop.pid}
 	}
 	return nil
 }
@@ -323,12 +353,21 @@ func loopEnv(env []string) []string {
 }
 
 // stopLoop ends the running sync loop, if there is one, and waits for it to
-// let go of the lock.
+// let go of the lock. Whoever started it: `posthook service install`,
+// `restart` and `uninstall` are commands about the loop, and the service's
+// own cannot run while another holds the lock.
 func stopLoop() error {
-	pid, running := holderToEnd()
+	loop, running := holderToEnd()
 	if !running {
 		return nil
 	}
+	return endLoop(loop)
+}
+
+// endLoop ends the loop holderToEnd named and waits for it to let go of the
+// lock.
+func endLoop(loop heldLoop) error {
+	pid := loop.pid
 	if pid == 0 {
 		return errors.New("a sync loop holds " + loopLockPath() + " but did not record its process id; end it by hand")
 	}
@@ -388,16 +427,23 @@ func installOnDemand() error {
 	}
 }
 
-// Reload replaces the running sync loop with one that has the environment
-// of the caller. The loop reads config.json again before every flush, and
-// where it sends comes from there alone (loopEnv), but a restriction in the
-// environment it was started with goes on deciding: the installer sets
-// POSTHOOK_CLOUD_SYNC_MODE for an organisation on metadata_only. Since the
-// new loop may lack a restriction the old one had, this is only for a caller
-// that was asked to widen: `posthook sync --set-sync-mode full`. It does
-// nothing where launchd or systemd run the loop, where no service is
-// installed, and where no loop is running: the next one starts with the
-// settings as they are then.
+// Reload replaces the sync loop the service is running with one that has the
+// environment of the caller. The loop reads config.json again before every
+// flush, and where it sends comes from there alone (loopEnv), but a
+// restriction in the environment it was started with goes on deciding: the
+// installer sets POSTHOOK_CLOUD_SYNC_MODE for an organisation on
+// metadata_only. Since the new loop may lack a restriction the old one had,
+// this is only for a caller that was asked to widen: `posthook sync
+// --set-sync-mode full`. It does nothing where launchd or systemd run the
+// loop, where no service is installed, and where no loop is running: the next
+// one starts with the settings as they are then.
+//
+// Nor does it touch a loop someone started by hand, which can hold the lock
+// while the service is installed (after a sign-in the service's own waits
+// for the first hook). That one runs in their terminal with the variables
+// they gave it, an endpoint for one; a command that changes a setting has no
+// business ending it and putting a loop of the service's in its place. It
+// reads config.json before every flush as any loop does.
 func Reload() error {
 	if !OnDemand() {
 		return nil
@@ -406,10 +452,14 @@ func Reload() error {
 	if !installed {
 		return nil
 	}
-	if _, running := loopHolder(); !running {
+	loop, running := holderToEnd()
+	if !running {
 		return nil
 	}
-	if err := stopLoop(); err != nil {
+	if loop.pid > 0 && !loop.service {
+		return nil
+	}
+	if err := endLoop(loop); err != nil {
 		return err
 	}
 	_, err := startLoop(exe)
@@ -428,8 +478,11 @@ func uninstallOnDemand() error {
 func onDemandInstalled() bool { return fileExists(markerPath()) }
 
 func onDemandStatus() string {
-	pid, running := loopHolder()
+	loop, running := readLoop()
+	pid := loop.pid
 	switch {
+	case onDemandInstalled() && running && pid > 0 && !loop.service:
+		return fmt.Sprintf("installed; a `posthook sync --loop` someone started is running (pid %d), and the service starts its own after that one ends", pid)
 	case onDemandInstalled() && running:
 		return fmt.Sprintf("installed and running (pid %d)", pid)
 	case onDemandInstalled():

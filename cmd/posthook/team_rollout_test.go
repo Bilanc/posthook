@@ -452,6 +452,90 @@ func TestSettingTheSyncModeReachesTheRunningService(t *testing.T) {
 	}
 }
 
+// With the service installed, the loop that is running is not always the
+// service's. After a sign-in the service's own waits for the first agent
+// event or commit, and someone can start `posthook sync --loop` in a terminal
+// before that, with an endpoint of their own in its environment. `posthook
+// sync --set-sync-mode full` replaces the loop posthook started (above). It
+// must not end this one and put a loop of the service's in its place, which
+// would send what is waiting to the endpoint in config.json.
+func TestSettingFullLeavesALoopStartedByHand(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the binary")
+	}
+	bin := filepath.Join(t.TempDir(), "posthook")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v: %s", err, out)
+	}
+	home := rolloutHome(t)
+	env, _ := rolloutEnv(t, home)
+	posthook := func(args ...string) (string, int) {
+		t.Helper()
+		return run(t, env, bin, args...)
+	}
+	t.Cleanup(func() { posthook("service", "uninstall") })
+
+	server := httptest.NewServer(newFakeCloud())
+	defer server.Close()
+
+	if out, code := posthook("sync", "--set-endpoint", server.URL+"/cloud", "--set-token", "test-key",
+		"--set-enabled", "true", "--set-sync-mode", "full"); code != 0 {
+		t.Fatalf("writing the sync settings exited with %d:\n%s", code, out)
+	}
+	if out, code := posthook("service", "install"); code != 0 {
+		t.Fatalf("`posthook service install` exited with %d:\n%s", code, out)
+	}
+	first := loopPID(t, posthook)
+	if first == 0 {
+		t.Fatal("after `posthook service install` no sync loop is running")
+	}
+	// A sign-out ends the loop, and after the sign-in nothing has started it
+	// again yet.
+	if p, err := os.FindProcess(first); err == nil {
+		_ = p.Kill()
+		_ = p.Release()
+	}
+	if !waitFor(20*time.Second, func() bool { return loopPID(t, posthook) == 0 }) {
+		t.Fatalf("the sync loop (pid %d) is still reported as running after it was ended", first)
+	}
+
+	byHand := exec.Command(bin, "sync", "--loop")
+	byHand.Env = append(append([]string{}, env...), "POSTHOOK_CLOUD_ENDPOINT="+server.URL+"/staging")
+	if err := byHand.Start(); err != nil {
+		t.Fatalf("starting `posthook sync --loop` by hand: %v", err)
+	}
+	ended := make(chan struct{})
+	go func() { _ = byHand.Wait(); close(ended) }()
+	t.Cleanup(func() {
+		_ = byHand.Process.Kill()
+		<-ended
+	})
+	if !waitFor(20*time.Second, func() bool { return loopPID(t, posthook) == byHand.Process.Pid }) {
+		out, _ := posthook("service", "status")
+		t.Fatalf("the loop started by hand (pid %d) is not the one reported as running:\n%s", byHand.Process.Pid, out)
+	}
+	if out, _ := posthook("service", "status"); !strings.Contains(out, "someone started") {
+		t.Errorf("`posthook service status` does not say that the loop running is one someone started:\n%s", out)
+	}
+
+	if out, code := posthook("sync", "--set-sync-mode", "full"); code != 0 {
+		t.Fatalf("`posthook sync --set-sync-mode full` exited with %d:\n%s", code, out)
+	}
+	// Time for a loop the command had started to take the lock.
+	time.Sleep(2 * time.Second)
+	select {
+	case <-ended:
+		t.Fatal("`posthook sync --set-sync-mode full` ended the loop someone started by hand")
+	default:
+	}
+	if got := loopPID(t, posthook); got != byHand.Process.Pid {
+		t.Errorf("after `posthook sync --set-sync-mode full` the loop running is pid %d, want the one started by hand (%d)", got, byHand.Process.Pid)
+	}
+}
+
 // promptMarker and fileContentMarker are text that must stay on the machine
 // in metadata_only mode: what the engineer typed, and what is in the file.
 const (

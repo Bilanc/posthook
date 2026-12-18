@@ -541,7 +541,9 @@ func runSyncConfigure(endpoint, token, enabled, syncMode string) error {
 	// replaced when this command asked for full, whatever the file said
 	// before, and for nothing else: as with a policy the server reported
 	// (syncLoopState), a token, endpoint or on/off edit never lifts a
-	// restriction the running loop has.
+	// restriction the running loop has. Only the loop posthook started is
+	// replaced: a `posthook sync --loop` someone runs in a terminal is theirs
+	// (service.Reload).
 	if syncMode == config.SyncModeFull {
 		if err := service.Reload(); err != nil {
 			logx.Warnf("could not restart the background sync service: %v — restart it with: posthook service restart", err)
