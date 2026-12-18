@@ -39,12 +39,9 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      # Only the packages whose tests already pass on Windows. The four left
-      # out (cmd/posthook, commands, ingest, installers) still have tests that
-      # assume a POSIX machine: a stand-in posthook that is a /bin/sh script, a
-      # bash command built around a Windows path, a directory made read-only
-      # with chmod, or code that is not ported yet. Add each package here once
-      # its tests pass.
+      # Only the packages whose tests already pass on Windows. Three are left
+      # out (commands, ingest, installers): each still has a test of code that
+      # is not ported yet. Add each package here once its tests pass.
       - name: Test (portable packages)
         run: >-
           go test -timeout 15m
@@ -58,10 +55,21 @@ jobs:
       - name: Test (hook commands)
         run: go test -run "TestPosthookCommand|TestPowerShellCommand|TestIsPosthookCommand|TestHookScript" ./internal/installers/
 
-      # How the uninstall and identity prompts read answers. The rest of
-      # the commands package still writes into HOME.
-      - name: Test (terminal prompts)
-        run: go test -run "TestConfirm|TestPromptIdentity" ./internal/commands/
+      # How the uninstall and identity prompts read answers, and how a binary
+      # that was moved aside is found and deleted: the last by a real cmd.exe,
+      # in a plain folder, one with a name cmd.exe gives a meaning to, and a
+      # network folder. -v shows whether the network folder was there to try.
+      # The rest of the commands package still writes into HOME.
+      - name: Test (terminal prompts and binaries moved aside)
+        run: go test -v -run "TestConfirm|TestPromptIdentity|TestOldBinaries|TestAfterExitScript|TestRemoveAfterExit" ./internal/commands/
+
+      # The command as a user runs it. This is where install.ps1 is run for
+      # real: an install from a release this test builds and serves itself,
+      # under the execution policy a new Windows machine has, then an update
+      # while posthook is running, then an uninstall. -v prints what each of
+      # them shows the user.
+      - name: Test (the binary and the Windows installer)
+        run: go test -timeout 20m -v ./cmd/posthook/...
 
       # The whole suite, to see what still fails on Windows. It does not
       # fail the job; drop continue-on-error once the steps above cover

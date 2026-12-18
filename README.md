@@ -58,11 +58,19 @@ posthook dash                   # open the web dashboard (needs Node >=24)
 
 `posthook init` installs (a) hook entries in each detected agent's global config and (b) a `git` symlink alongside the posthook binary that intercepts every git command. There's no per-repo setup — clones, new repos, and existing repos all just work.
 
+**On Windows** (a preview, see [Limitations](#limitations)) the installer is a PowerShell script. It does steps 1 to 3: it puts `posthook.exe` in `%USERPROFILE%\.local\bin`, adds that folder to your user `PATH` if it is not on it, and runs `posthook init`. There is no git shadow on Windows, so nothing has to come before git on `PATH`.
+
+```powershell
+irm https://raw.githubusercontent.com/Bilanc/posthook/main/install.ps1 | iex
+```
+
+It works in the Windows PowerShell that comes with Windows 10 and 11 and in PowerShell 7, with the execution policy left as it is. The first release with a Windows build is 0.8.1; for an older release the installer stops and says so.
+
 **Locked-down machine?** If you can't put `~/.local/bin` ahead of the real git on `PATH`, `init` also writes a global git template (`init.templateDir`) as a fallback. New repos created with `git init` are still tracked; for existing repos in that mode, run `posthook track <path>`.
 
 ### Requirements
 
-- **macOS or Linux**, including Linux inside WSL. The installer downloads a prebuilt, statically-linked binary — no toolchain required. Native Windows has no installer or release build yet: posthook builds there from source and its agent hooks work, but without the git shadow. See [Limitations](#limitations).
+- **macOS or Linux**, including Linux inside WSL. The installer downloads a prebuilt, statically-linked binary — no toolchain required. **Native Windows** (x64 and ARM64, Windows 10 1803 or later) has an installer and a release build from 0.8.1, as a preview: its agent hooks work, but there is no git shadow and no background sync service yet. See [Limitations](#limitations).
 - **Node.js 24+** (optional) to run `posthook dash`. The dashboard reads your SQLite file through Node's built-in `node:sqlite`. Without Node, every CLI command still works — you just won't have the web dashboard.
 - Building from source (contributors only) needs **Go 1.23+** — see [Building from source](#building-from-source).
 
@@ -241,7 +249,7 @@ Posthook records the path to the real git binary in `~/.posthook/git-path` at in
 - `posthook prune` — delete events and prompts older than the retention window (default 365 days) from the local store; sessions, commits, attribution and the edit events behind it are always kept. The background worker does this automatically once a day, so you only need it by hand to tighten the window or reclaim space: `--older-than 90d` (also `Nw`, `Nm`, `Ny`), `--dry-run` counts without deleting, `--vacuum` shrinks the file afterwards, `--include-unsynced` lifts the cloud-mode rule that only synced rows are pruned, `--set-retention-days N` writes `storage.retention_days` to `~/.posthook/config.json` (0 = keep forever).
 - `posthook identity` — show or set the engineer identity (work email + name) stamped on every session; it's how the team dashboard attributes activity to people. `--setup` detects a default from git config and confirms it interactively (the team installer runs this), `--set-email/--set-name` write it directly. The confirmed identity takes precedence over per-repo git config.
 - `posthook service install|uninstall|status|restart` — manage a background daemon (launchd on macOS, systemd `--user` on Linux) that runs `posthook sync --loop` so a connected machine keeps flushing across reboots. The team installer sets this up automatically. `restart` hands a running daemon over to an upgraded binary, and does nothing on a machine that has no daemon.
-- `posthook update` — update posthook to the latest release by re-running the official installer (the same as installing from curl again): downloads the latest binary for your OS/arch (sha256 verified), refreshes the dashboard bundle, and re-runs `posthook init`. Your local database and cloud-sync config are left untouched. `--version X.Y.Z` pins a specific release.
+- `posthook update` — update posthook to the latest release by re-running the official installer (the same as installing again: `install.sh`, or `install.ps1` in PowerShell on Windows): downloads the latest binary for your OS/arch (sha256 verified), refreshes the dashboard bundle, and re-runs `posthook init`. Your local database and cloud-sync config are left untouched. `--version X.Y.Z` pins a specific release.
 - `posthook version` — print the version, commit, build date and platform.
 - `posthook completion bash|zsh|fish|powershell` — print a shell completion script.
 - `posthook track <repo-path>` — install the fallback per-repo `post-commit` hook for an existing repo.
@@ -309,7 +317,8 @@ All installers are idempotent and preserve pre-existing user hooks. Re-running `
 - `POSTHOOK_CLOUD_ENDPOINT` / `POSTHOOK_CLOUD_TOKEN` / `POSTHOOK_CLOUD_ENABLED` / `POSTHOOK_CLOUD_FLUSH_SECS` / `POSTHOOK_CLOUD_SYNC_MODE` — override cloud-sync settings without editing `config.json` (handy for pointing one binary at a staging endpoint). `POSTHOOK_CLOUD_SYNC_MODE` is `full` or `metadata_only`; it can tighten a machine but never widen one whose `config.json` says `metadata_only`, and anything else pauses sync (nothing is sent) until it is fixed with `posthook sync --set-sync-mode`.
 - `POSTHOOK_RETENTION_DAYS` — override `storage.retention_days`: how many days of events and prompts the local store keeps (default `365`, `0` = forever).
 - `POSTHOOK_ENGINEER_EMAIL` / `POSTHOOK_ENGINEER_NAME` — override the engineer identity; `posthook identity --setup` persists them without prompting (handy for MDM or dotfiles installs).
-- `POSTHOOK_API_KEY` / `POSTHOOK_VERSION` / `POSTHOOK_INSTALL_DIR` — read by `install.sh`: a team install key enables cloud sync + the background daemon, `POSTHOOK_VERSION` pins a release (default: latest), and `POSTHOOK_INSTALL_DIR` chooses the install directory (default `~/.local/bin`). The team install link also exports `POSTHOOK_CLOUD_SYNC_MODE` when the org has chosen metadata-only sync, and the installer refuses to enable sync at all if the binary cannot honour it.
+- `POSTHOOK_API_KEY` / `POSTHOOK_VERSION` / `POSTHOOK_INSTALL_DIR` — read by `install.sh` and `install.ps1`: a team install key enables cloud sync + the background daemon, `POSTHOOK_VERSION` pins a release (default: latest), and `POSTHOOK_INSTALL_DIR` chooses the install directory (default `~/.local/bin`). On Windows `posthook update` installs into the folder the running posthook is in, so a folder chosen this way is kept without setting the variable again. The team install link also exports `POSTHOOK_CLOUD_SYNC_MODE` when the org has chosen metadata-only sync, and the installer refuses to enable sync at all if the binary cannot honour it.
+- `POSTHOOK_NO_MODIFY_PATH=1` — read by `install.ps1`: leave the user `PATH` alone. Without it the Windows installer adds the install folder to the end of your user `PATH` when it is not there yet, and changes nothing else on it.
 
 ## Privacy
 
@@ -411,11 +420,12 @@ internal/
     githook.go                   per-repo post-commit hook + global template
   ingest/                        Event + commit capture core
   commands/                      Cobra command implementations
-dash/                            Web dashboard (Next.js), downloaded into ~/.posthook/dash by install.sh
+dash/                            Web dashboard (Next.js), downloaded into ~/.posthook/dash by the installers
 plugins/devin/                   Devin plugin: the hooks that call posthook ingest in a Devin session
 docs/assets/                     README diagrams (hand-authored SVG)
 install.sh                       Network installer: downloads the release binary + dashboard bundle
-.goreleaser.yaml                 Release build (CGO_ENABLED=0 cross-compile to darwin/linux × amd64/arm64)
+install.ps1                      The same for Windows, in PowerShell
+.goreleaser.yaml                 Release build (CGO_ENABLED=0 cross-compile to darwin/linux/windows × amd64/arm64)
 .github/workflows/               release.yml (a v* tag builds the release and the dashboard bundle),
                                  test.yml (Windows build, vet and tests on every pull request)
 ```
@@ -438,7 +448,7 @@ install.sh                       Network installer: downloads the release binary
 - **A rename is followed only when the agent's edit is made under the new name.** An edit made under the old name and committed together with the move is recorded under the new name and credited nothing. `posthook blame` of the new name does not show agent lines that were committed under the old one. A commit recorded before 0.7.0 keeps the `{old => new}` path git printed for its rename, and no credit for that file.
 - **`MultiEdit` with identical replacement strings** attributes both edits to the first match.
 - **JetBrains IDEs are covered only for a Windows editor working in a WSL project.** GitHub documents hooks for JetBrains only in a repository's `.github/hooks/`, and posthook writes that file only through `posthook wsl-hooks --repo`.
-- **Native Windows is a first step, not a supported install.** Since 0.7.0 posthook builds for Windows from source, and `posthook init` writes each agent's hook command for the shell that agent runs its hooks in there (Git Bash for Claude Code, PowerShell for Cursor, Codex and Copilot). There is no installer and no release build. There is no git shadow either (it is a symlink ahead of git on `PATH`), so commits are captured by the per-repo `post-commit` hook only: the git template, or `posthook track <path>`. `install-shadow`, `uninstall-shadow`, `update` and `service install`/`uninstall` say they are not supported there. File paths (drive letters, backslashes) and the reading of shell commands still assume a POSIX machine. On a Windows machine, install posthook inside WSL.
+- **Native Windows is a preview, not a supported install.** Since 0.7.0 posthook builds for Windows from source, and `posthook init` writes each agent's hook command for the shell that agent runs its hooks in there (Git Bash for Claude Code, PowerShell for Cursor, Codex and Copilot). From 0.8.1 there is a release build and an installer (`install.ps1`), and `posthook update` and `posthook uninstall` work there. There is no git shadow (it is a symlink ahead of git on `PATH`), so commits are captured by the per-repo `post-commit` hook only: the git template, or `posthook track <path>`. There is no background sync service either: a team install writes the sync settings, and `posthook sync --loop` has to be started by hand. `install-shadow`, `uninstall-shadow` and `service install`/`uninstall` say they are not supported there. File paths (drive letters, backslashes) and the reading of shell commands still assume a POSIX machine. For numbers you rely on, install posthook inside WSL for now.
 
 ## Building from source
 
@@ -461,7 +471,7 @@ cd dash && npm ci && npm run build
 
 Issues and pull requests are welcome. The CLI has no runtime dependencies beyond a Go toolchain, so `go build ./...` and `go test ./...` are all you need to get going. Each `internal/` package is small and single-purpose — the line-range extractor, installers, and transcript parser are all pure and unit-tested, which is the easiest place to start.
 
-CI (`.github/workflows/test.yml`) runs on Windows for every pull request and every push to `main`: it builds and vets the module (`GOOS=windows go build ./...` and `GOOS=windows go vet ./...` do the same from macOS or Linux) and tests the packages whose tests already pass there. The whole suite also runs in a step that cannot fail the job, to show what still needs porting. No CI job runs the tests on macOS or Linux yet, so run `go test ./...` yourself before you open a pull request.
+CI (`.github/workflows/test.yml`) runs on Windows for every pull request and every push to `main`: it builds and vets the module (`GOOS=windows go build ./...` and `GOOS=windows go vet ./...` do the same from macOS or Linux) and tests the packages whose tests already pass there. It also runs the Windows installer for real: `install.ps1` installs a release that the test builds and serves itself into a scratch home folder, then `posthook update` and `posthook uninstall` run against it (`cmd/posthook/install_windows_test.go`). The whole suite also runs in a step that cannot fail the job, to show what still needs porting. No CI job runs the tests on macOS or Linux yet, so run `go test ./...` yourself before you open a pull request.
 
 The tests are safe to run on a machine that has posthook installed. A posthook install gives every new git repository a hook that reports to `~/.posthook`, and a test that reached it would record its scratch repositories in your own database. So each package whose tests run git or read `~/.posthook` starts them from `testenv.Run` in a `TestMain` (see any `main_test.go`), which gives them a throwaway home directory. A new test package that does either needs the same.
 

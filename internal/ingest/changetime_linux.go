@@ -9,7 +9,7 @@ import (
 )
 
 // changedAt is when a file last changed; see the darwin file.
-func changedAt(info os.FileInfo) (at time.Time, ok bool) {
+func changedAt(_ string, info os.FileInfo) (at time.Time, ok bool) {
 	st, isStat := info.Sys().(*syscall.Stat_t)
 	if !isStat {
 		return time.Time{}, false

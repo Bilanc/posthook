@@ -505,7 +505,7 @@ func readLookFile(db *store.DB, root, rel string, look store.PendingLook, holds 
 	if err != nil || !info.Mode().IsRegular() || info.Size() > store.MaxSnapshotBytes {
 		return nil
 	}
-	changed, changeKnown := changedAt(info)
+	changed, changeKnown := changedAt(path, info)
 	if !changeKnown {
 		changed = info.ModTime()
 	}
