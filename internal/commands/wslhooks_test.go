@@ -12,6 +12,7 @@ import (
 	"github.com/bilanc/posthook/internal/ingest"
 	"github.com/bilanc/posthook/internal/installers"
 	"github.com/bilanc/posthook/internal/store"
+	"github.com/bilanc/posthook/internal/testenv"
 	"github.com/bilanc/posthook/internal/wslpath"
 )
 
@@ -25,7 +26,7 @@ func TestWSLHookIngestHelper(t *testing.T) {
 	// A TestMain that gives the package a home of its own runs in this
 	// process too. The event belongs under the home the hook started with.
 	if home := os.Getenv("POSTHOOK_TEST_INGEST_HOME"); home != "" {
-		os.Setenv("HOME", home)
+		testenv.UseHome(home)
 	}
 	if err := ingest.SpoolAgentEvent("github-copilot"); err != nil {
 		os.Exit(1)
@@ -75,7 +76,7 @@ func wslStandIns(t *testing.T, corrupt bool) (posthook string) {
 func isolateWSLHooks(t *testing.T) (home, winHome string) {
 	t.Helper()
 	home = t.TempDir()
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
 	t.Setenv("POSTHOOK_BIN", "")
 	t.Setenv("POSTHOOK_WINDOWS_HOME", "")

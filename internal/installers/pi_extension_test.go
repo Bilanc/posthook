@@ -60,26 +60,34 @@ func runPiExtension(t *testing.T, node, bin, scenario string) time.Duration {
 	if err := os.MkdirAll(cwd, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The driver writes to a file and not to a pipe. With a pipe, waiting for
+	// the driver also waits for every process that still holds the pipe, and
+	// a stand-in posthook that outlives the driver could be one. What is
+	// timed is how long the driver itself stays up.
+	logPath := filepath.Join(dir, "driver.log")
+	log, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
 	cmd := exec.Command(node, "--disable-warning=ExperimentalWarning", filepath.Join(dir, "driver.mjs"))
 	cmd.Env = append(os.Environ(), "DRIVER_CWD="+cwd, "DRIVER_SCENARIO="+scenario)
+	cmd.Stdout, cmd.Stderr = log, log
 	start := time.Now()
-	out, err := cmd.CombinedOutput()
+	err = cmd.Run()
+	took := time.Since(start)
 	if err != nil {
+		out, _ := os.ReadFile(logPath)
 		t.Fatalf("driver: %v\n%s", err, out)
 	}
-	return time.Since(start)
+	return took
 }
 
 // fakePosthook is a stand-in binary that saves each event it is sent as its
 // own file in dir.
 func fakePosthook(t *testing.T, dir string) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "posthook")
-	mustWrite(t, bin, "#!/bin/sh\ncat > \""+dir+"/$$.json\"\n")
-	if err := os.Chmod(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return bin
+	return standIn(t, "save:"+dir)
 }
 
 func sentToolUseIDs(t *testing.T, dir string) []string {
@@ -141,12 +149,9 @@ func TestPiExtensionReportsFailedFileToolsThatChangedTheFile(t *testing.T) {
 // wait in session_shutdown.
 func TestPiExtensionDoesNotHoldPiOpen(t *testing.T) {
 	node := requireNodeTS(t)
-	bin := filepath.Join(t.TempDir(), "posthook")
-	mustWrite(t, bin, "#!/bin/sh\nsleep 30\n")
-	if err := os.Chmod(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	took := runPiExtension(t, node, bin, `
+	hold := filepath.Join(t.TempDir(), "hold")
+	mustWrite(t, hold, "")
+	took := runPiExtension(t, node, standIn(t, "stuck:"+hold), `
 		await fire("tool_result", { toolName: "bash", toolCallId: "t1", input: { command: "true" }, isError: false });
 	`)
 	if took > 10*time.Second {
@@ -158,13 +163,8 @@ func TestPiExtensionDoesNotHoldPiOpen(t *testing.T) {
 // sitting out the flush timeout.
 func TestPiExtensionShutdownDoesNotWaitOutTheTimeout(t *testing.T) {
 	node := requireNodeTS(t)
-	bin := filepath.Join(t.TempDir(), "posthook")
-	mustWrite(t, bin, "#!/bin/sh\nsleep 0.3\ncat > /dev/null\n")
-	if err := os.Chmod(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	// Shutdown starts while the ingest is still running, so it waits for it.
-	took := runPiExtension(t, node, bin, `
+	took := runPiExtension(t, node, standIn(t, "slow"), `
 		await fire("tool_result", { toolName: "bash", toolCallId: "t1", input: { command: "true" }, isError: false });
 	`)
 	if took > 1800*time.Millisecond {

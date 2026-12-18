@@ -5,10 +5,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 // The hook command as an agent runs it: `posthook ingest --agent <slug>` with
@@ -22,6 +25,9 @@ func TestHookCommandPrintsNothingAndExitsZero(t *testing.T) {
 		t.Skip("builds the binary")
 	}
 	bin := filepath.Join(t.TempDir(), "posthook")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v: %s", err, out)
 	}
@@ -48,15 +54,18 @@ func TestHookCommandPrintsNothingAndExitsZero(t *testing.T) {
 		}
 	})
 
+	// Forward slashes: a backslash in a Windows path would be an escape
+	// inside the JSON, and the two payloads below have to be valid JSON.
+	cwd := filepath.ToSlash(home)
 	payloads := map[string]string{
-		"a prompt":       `{"hook_event_name":"UserPromptSubmit","session_id":"hook-cmd","cwd":"` + home + `","prompt":"a prompt"}`,
-		"a tool call":    `{"hook_event_name":"PostToolUse","session_id":"hook-cmd","cwd":"` + home + `","tool_name":"Bash","tool_input":{"command":"ls"}}`,
+		"a prompt":       `{"hook_event_name":"UserPromptSubmit","session_id":"hook-cmd","cwd":"` + cwd + `","prompt":"a prompt"}`,
+		"a tool call":    `{"hook_event_name":"PostToolUse","session_id":"hook-cmd","cwd":"` + cwd + `","tool_name":"Bash","tool_input":{"command":"ls"}}`,
 		"not JSON":       `this is not JSON`,
 		"nothing at all": ``,
 	}
 	for name, payload := range payloads {
 		cmd := exec.Command(bin, "ingest", "--agent", "claude-code")
-		cmd.Env = append(os.Environ(), "HOME="+home, "POSTHOOK_DEBUG=")
+		cmd.Env = append(append(os.Environ(), testenv.HomeEnv(home)...), "POSTHOOK_DEBUG=")
 		cmd.Stdin = strings.NewReader(payload)
 		var stdout bytes.Buffer
 		cmd.Stdout = &stdout

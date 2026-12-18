@@ -13,6 +13,7 @@ import (
 	"github.com/bilanc/posthook/internal/paths"
 	"github.com/bilanc/posthook/internal/spool"
 	"github.com/bilanc/posthook/internal/store"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 // These tests follow attribution across the commits a git host makes. An
@@ -30,6 +31,12 @@ func agentEdit(t *testing.T, session, repo, rel, oldString, newString string) {
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Git for Windows checks files out with CRLF unless told otherwise. An
+	// agent editing such a file writes its line endings, so the edit does too.
+	if strings.Contains(string(before), "\r\n") {
+		oldString = strings.ReplaceAll(oldString, "\n", "\r\n")
+		newString = strings.ReplaceAll(newString, "\n", "\r\n")
 	}
 	if !strings.Contains(string(before), oldString) {
 		t.Fatalf("test setup: %s does not hold %q", rel, oldString)
@@ -330,7 +337,7 @@ func TestBlameOnATeammatesCloneAfterASquashMerge(t *testing.T) {
 
 	_ = store.Close()
 	mate := t.TempDir()
-	t.Setenv("HOME", mate)
+	testenv.SetHome(t, mate)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(mate, ".config"))
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(mate, ".gitconfig"))
 	if err := os.MkdirAll(filepath.Join(mate, ".posthook"), 0o755); err != nil {
@@ -367,7 +374,7 @@ func TestBlameOfATeammatesCommitPickedHere(t *testing.T) {
 	// The teammate's machine, with posthook installed before any of this.
 	_ = store.Close()
 	mate := t.TempDir()
-	t.Setenv("HOME", mate)
+	testenv.SetHome(t, mate)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(mate, ".config"))
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(mate, ".gitconfig"))
 	if err := os.MkdirAll(filepath.Join(mate, ".posthook"), 0o755); err != nil {

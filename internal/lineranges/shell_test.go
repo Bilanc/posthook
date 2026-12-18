@@ -96,6 +96,22 @@ func TestParseShellWritesIgnoresNonFiles(t *testing.T) {
 	}
 }
 
+// The shell expands ~ only at the start of a word. Anywhere else it is part
+// of the file's name, as in the short form Windows gives a long folder name.
+func TestParseShellWritesTildeInsideAName(t *testing.T) {
+	for _, path := range []string{"draft.txt~", "notes~1.txt", "C:/Users/RUNNER~1/AppData/Local/Temp/a.txt"} {
+		got := ParseShellWrites("cat > " + path + " <<'EOF'\nhello\nEOF")
+		if len(got) != 1 || got[0].FilePath != path || !got[0].Known || got[0].Content != "hello\n" {
+			t.Errorf("a write to %s was read as %#v", path, got)
+		}
+	}
+	for _, path := range []string{"~/notes.txt", "~sam/notes.txt", "~"} {
+		if got := ParseShellWrites("cat > " + path + " <<'EOF'\nhello\nEOF"); len(got) != 0 {
+			t.Errorf("a write to %s, in a home directory not known here, was read as %#v", path, got)
+		}
+	}
+}
+
 func TestParseShellWritesMultipleHeredocsAndTargets(t *testing.T) {
 	cmd := "cat > a.txt <<'EOF'\nA\nEOF\ncat > b.txt <<'EOF'\nB\nB2\nEOF"
 	got := ParseShellWrites(cmd)

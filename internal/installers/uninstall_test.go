@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/bilanc/posthook/internal/paths"
+	"github.com/bilanc/posthook/internal/testenv"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -20,7 +21,7 @@ const testBin = "/opt/bin/posthook"
 func isolate(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
 	t.Setenv("POSTHOOK_BIN", "")
 	t.Setenv("PI_CODING_AGENT_DIR", "")

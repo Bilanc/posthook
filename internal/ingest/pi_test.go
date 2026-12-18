@@ -6,11 +6,12 @@ import (
 	"testing"
 
 	"github.com/bilanc/posthook/internal/lineranges"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 func TestNormalizePiPayload(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	cases := []struct {
 		name      string
 		toolName  string

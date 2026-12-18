@@ -6,12 +6,14 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 // setHome points paths.PosthookDir() at a temp dir for the duration of a test.
 func setHome(t *testing.T) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	testenv.SetHome(t, t.TempDir())
 }
 
 func TestWriteThenDrainRoundTrips(t *testing.T) {

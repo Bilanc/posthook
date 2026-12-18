@@ -45,6 +45,12 @@ func agentReplace(t *testing.T, session, repo, rel, oldString, newString string)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Git for Windows checks files out with CRLF unless told otherwise. An
+	// agent editing such a file writes its line endings, so the edit does too.
+	if strings.Contains(string(before), "\r\n") {
+		oldString = strings.ReplaceAll(oldString, "\n", "\r\n")
+		newString = strings.ReplaceAll(newString, "\n", "\r\n")
+	}
 	if !strings.Contains(string(before), oldString) {
 		t.Fatalf("test setup: %s does not hold %q", rel, oldString)
 	}

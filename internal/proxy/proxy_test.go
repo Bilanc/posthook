@@ -10,6 +10,7 @@ import (
 
 	"github.com/bilanc/posthook/internal/notes"
 	"github.com/bilanc/posthook/internal/spool"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 func TestSplitGitInvocation(t *testing.T) {
@@ -293,7 +294,7 @@ func TestPushQueuesTheCommitsNoRemoteHas(t *testing.T) {
 		t.Skip("git not on PATH")
 	}
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	root := t.TempDir()
 	remote := filepath.Join(root, "remote.git")
 	repo := filepath.Join(root, "repo")

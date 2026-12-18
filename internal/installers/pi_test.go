@@ -30,7 +30,7 @@ func TestPiAgentDirHonoursEnv(t *testing.T) {
 		t.Errorf("PiExtensionPath = %s, want %s", got, want)
 	}
 	t.Setenv("PI_CODING_AGENT_DIR", "/srv/pi")
-	if got := paths.PiExtensionPath(); got != "/srv/pi/extensions/posthook.ts" {
+	if got, want := paths.PiExtensionPath(), filepath.Join("/srv/pi", "extensions", "posthook.ts"); got != want {
 		t.Errorf("PiExtensionPath = %s", got)
 	}
 }

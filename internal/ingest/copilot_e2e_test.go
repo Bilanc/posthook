@@ -12,6 +12,7 @@ import (
 
 	"github.com/bilanc/posthook/internal/spool"
 	"github.com/bilanc/posthook/internal/store"
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 // A Copilot CLI session stream as written to
@@ -28,7 +29,12 @@ const copilotCLIStreamFixture = `{"type":"session.start","data":{"sessionId":"60
 func isolateIngest(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	// The store keeps one open database for the whole process. Close the one
+	// an earlier test left, so that this test opens its own, and close this
+	// test's before its home is removed: Windows does not delete an open file.
+	_ = store.Close()
+	t.Cleanup(func() { _ = store.Close() })
+	testenv.SetHome(t, home)
 	t.Setenv("COPILOT_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
@@ -78,8 +84,8 @@ func deliver(t *testing.T, agent, cwd string, payload map[string]any) {
 
 // openDB returns the process-cached store handle. store.Open caches one
 // handle per process, so the end-to-end scenarios below share a single
-// isolated HOME and never close it; they stay independent through distinct
-// session ids and repos.
+// isolated HOME and do not close it themselves (isolateIngest does, when the
+// test ends); they stay independent through distinct session ids and repos.
 func openDB(t *testing.T) *store.DB {
 	t.Helper()
 	db, err := store.Open()
@@ -223,7 +229,7 @@ func testCopilotCreateWithoutRanges(t *testing.T, home string) {
 		Scan(&storedTool, &content, &filePath); err != nil {
 		t.Fatalf("stored payload: %v", err)
 	}
-	if storedTool.String != "Write" || content.String != "package x\n\nfunc A() {}\n" || !strings.HasSuffix(filePath.String, "src/new.go") {
+	if storedTool.String != "Write" || content.String != "package x\n\nfunc A() {}\n" || !strings.HasSuffix(filepath.ToSlash(filePath.String), "src/new.go") {
 		t.Errorf("stored tool=%q content=%q file=%q", storedTool.String, content.String, filePath.String)
 	}
 	if got := rangesForSession(t, db, "create-1"); len(got) != 0 {

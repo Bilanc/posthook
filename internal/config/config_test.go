@@ -4,12 +4,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 func writeConfig(t *testing.T, body string) {
 	t.Helper()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	t.Setenv("POSTHOOK_CLOUD_SYNC_MODE", "")
 	if err := os.MkdirAll(filepath.Join(home, ".posthook"), 0o755); err != nil {
 		t.Fatal(err)
@@ -81,7 +83,7 @@ func TestSetSyncMode_PreservesEverythingElse(t *testing.T) {
 
 // The env override may tighten or pause a machine, never widen one.
 func TestLoad_EnvCannotWidenSyncMode(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testenv.SetHome(t, t.TempDir())
 	for _, tc := range []struct{ disk, env, want string }{
 		{"metadata_only", "full", "metadata_only"},
 		{"metadata_only", "metadata-only", "metadata_only"},

@@ -544,7 +544,14 @@ func plausibleTarget(p string) bool {
 	if strings.HasPrefix(p, "/dev/") || strings.HasPrefix(p, "/proc/") {
 		return false
 	}
-	if strings.ContainsAny(p, "$`*?~") {
+	if strings.ContainsAny(p, "$`*?") {
+		return false
+	}
+	// The shell puts a home directory in place of ~ only where a word starts
+	// with it (~/notes.txt, ~sam/notes.txt), and which directory is not known
+	// here. Anywhere else ~ is an ordinary character of the name: draft.txt~,
+	// or C:/Users/LONGNA~1/..., the short form Windows gives a long name.
+	if strings.HasPrefix(p, "~") {
 		return false
 	}
 	return true

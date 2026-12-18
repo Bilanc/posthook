@@ -17,15 +17,58 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"testing"
 )
+
+// homeVars are the variables the home directory is read from. posthook asks
+// os.UserHomeDir, which reads USERPROFILE on Windows and HOME everywhere
+// else. git reads HOME on every system, Windows included. So on Windows a
+// home is only moved when both are: with HOME alone, git follows and
+// posthook stays where it was.
+func homeVars() []string {
+	if runtime.GOOS == "windows" {
+		return []string{"HOME", "USERPROFILE"}
+	}
+	return []string{"HOME"}
+}
+
+// SetHome gives one test a home directory of its own, and puts the previous
+// one back when the test ends. Use it wherever a test would write
+// t.Setenv("HOME", dir): that line alone leaves posthook, on Windows, in the
+// home the whole package shares, where one test finds what another left.
+func SetHome(t testing.TB, home string) {
+	t.Helper()
+	for _, key := range homeVars() {
+		t.Setenv(key, home)
+	}
+}
+
+// UseHome moves the home directory for the rest of the process. It is for
+// what cannot go through a test's t.Setenv: a TestMain, a store that is
+// opened once for a whole package, a helper process.
+func UseHome(home string) {
+	for _, key := range homeVars() {
+		os.Setenv(key, home)
+	}
+}
+
+// HomeEnv is the environment that gives a child process home as its home
+// directory, to append to its cmd.Env.
+func HomeEnv(home string) []string {
+	var env []string
+	for _, key := range homeVars() {
+		env = append(env, key+"="+home)
+	}
+	return env
+}
 
 // Run runs a package's tests under a throwaway home directory and returns
 // their exit code. Call it from TestMain:
 //
 //	func TestMain(m *testing.M) { os.Exit(testenv.Run(m.Run)) }
 //
-// A test that needs a particular home still sets one with t.Setenv; this is
-// what it gets back afterwards, and what every other test starts with.
+// A test that needs a particular home sets one with SetHome; this is what it
+// gets back afterwards, and what every other test starts with.
 func Run(tests func() int) int {
 	home, err := os.MkdirTemp("", "posthook-test-home-")
 	if err != nil {
@@ -34,11 +77,7 @@ func Run(tests func() int) int {
 	}
 	defer os.RemoveAll(home)
 
-	os.Setenv("HOME", home)
-	if runtime.GOOS == "windows" {
-		// Where os.UserHomeDir looks on Windows.
-		os.Setenv("USERPROFILE", home)
-	}
+	UseHome(home)
 	// git looks for its global configuration in these before, or as well
 	// as, HOME. Unset, both follow HOME, including the one a test sets for
 	// itself.

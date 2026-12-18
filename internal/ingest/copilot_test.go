@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/bilanc/posthook/internal/testenv"
 )
 
 const patchText = "*** Begin Patch\n*** Update File: docs/posthook/mdm-deployment.mdx\n@@\n <Note>\n-  old line\n+  new line\n </Note>\n*** End Patch\n"
@@ -233,7 +235,7 @@ func TestNormalizeEventTypeCopilot(t *testing.T) {
 
 func TestCopilotTranscriptPathDiscovery(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testenv.SetHome(t, home)
 	t.Setenv("COPILOT_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 
