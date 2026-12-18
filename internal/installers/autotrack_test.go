@@ -416,6 +416,21 @@ func TestTheHookPosthookWritesHoldsNothingElse(t *testing.T) {
 	if onlyPosthookHook("#!/bin/sh\necho theirs\n") {
 		t.Error("onlyPosthookHook is true for a hook without posthook's marker")
 	}
+	// A line of someone else's that only mentions one of posthook's
+	// commands, or adds to one, is theirs.
+	whole := hookScriptFor("/usr/local/bin/posthook", "linux")
+	for _, theirs := range []string{
+		`echo "ran posthook notes configure " >> /tmp/log`,
+		`npm test && "/usr/local/bin/posthook"` + hookNotesTail,
+		`"/usr/local/bin/posthook"` + hookNotesTail + `; npm test`,
+		`"$(npm test)"` + hookNotesTail,
+		`"a"; npm test; "b"` + hookIngestTail,
+		`/usr/local/bin/posthook` + hookIngestTail,
+	} {
+		if onlyPosthookHook(whole + theirs + "\n") {
+			t.Errorf("onlyPosthookHook is true for a hook with this line added:\n%s", theirs)
+		}
+	}
 }
 
 // The hook is put in place with its whole content in one step, and only

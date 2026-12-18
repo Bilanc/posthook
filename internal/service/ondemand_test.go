@@ -351,3 +351,43 @@ func TestThePidInTheLockFileIsOnlyEverTheLoopHoldingTheLock(t *testing.T) {
 		t.Errorf("a loop that ended by itself left %q in the lock file", data)
 	}
 }
+
+// The loop inherits the environment of whatever starts it. Where it sends
+// and whether must come from config.json, as under launchd and systemd, so
+// the variables that would override those are not passed on. What can only
+// hold a machine back is.
+func TestTheLoopInheritsRestrictionsAndNotWhereItSends(t *testing.T) {
+	in := []string{
+		"PATH=/usr/bin",
+		"=C:=C:\\Users\\a", // Windows keeps a drive's folder in a variable like this
+		"POSTHOOK_API_KEY=team-key",
+		"POSTHOOK_CLOUD_ENDPOINT=https://elsewhere.example",
+		"Posthook_Cloud_Token=stale",
+		"POSTHOOK_CLOUD_SYNC_MODE=metadata_only",
+		"POSTHOOK_ENGINEER_EMAIL=a@example.com",
+	}
+	want := []string{
+		"PATH=/usr/bin",
+		"=C:=C:\\Users\\a",
+		"POSTHOOK_CLOUD_SYNC_MODE=metadata_only",
+		"POSTHOOK_ENGINEER_EMAIL=a@example.com",
+	}
+	if got := loopEnv(in); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("loopEnv passed on\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	// On is the file's to say. Off, in any spelling config.Load reads as
+	// off, stays.
+	for value, kept := range map[string]bool{
+		"1": false, "true": false, "TRUE": false,
+		"0": true, "false": true, "no": true, "": true,
+	} {
+		kv := "POSTHOOK_CLOUD_ENABLED=" + value
+		got := loopEnv([]string{kv})
+		if kept && (len(got) != 1 || got[0] != kv) {
+			t.Errorf("loopEnv dropped %q, which turns sync off", kv)
+		}
+		if !kept && len(got) != 0 {
+			t.Errorf("loopEnv passed on %q, which turns sync on whatever config.json says", kv)
+		}
+	}
+}

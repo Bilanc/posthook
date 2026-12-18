@@ -45,9 +45,16 @@ func hookScriptFor(binaryPath, goos string) string {
 	return "#!/bin/sh\n" +
 		hookMarker + "\n" +
 		"# Captures commit metadata after every successful commit. Safe to fail silently.\n" +
-		bin + ` ingest --kind git-commit --repo-root "$(git rev-parse --show-toplevel)" --sha "$(git rev-parse HEAD)" >/dev/null 2>&1 || true` + "\n" +
-		bin + ` notes configure "$(git rev-parse --show-toplevel)" >/dev/null 2>&1 || true` + "\n"
+		bin + hookIngestTail + "\n" +
+		bin + hookNotesTail + "\n"
 }
+
+// What follows the quoted path of the binary on the two lines of the hook
+// that run something. onlyPosthookHook knows posthook's lines by them.
+const (
+	hookIngestTail = ` ingest --kind git-commit --repo-root "$(git rev-parse --show-toplevel)" --sha "$(git rev-parse HEAD)" >/dev/null 2>&1 || true`
+	hookNotesTail  = ` notes configure "$(git rev-parse --show-toplevel)" >/dev/null 2>&1 || true`
+)
 
 // ConfigureNotesTransport installs posthook's notes fetch refspec on origin
 // and removes the legacy fetch/push refspecs. Returns true iff config was

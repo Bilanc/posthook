@@ -263,8 +263,9 @@ func TrackedHooks() []string {
 }
 
 // onlyPosthookHook reports whether a hook holds nothing but what posthook
-// writes: its marker, comments, and the two commands it runs. A hook that
-// someone has added a line of their own to is not only posthook's.
+// writes: its marker, comments, and the two lines it runs, each whole and as
+// hookScriptFor writes it. A hook that someone has added a line of their own
+// to, or to one of posthook's lines, is not only posthook's.
 func onlyPosthookHook(content string) bool {
 	if !isPosthookHook(content) {
 		return false
@@ -274,9 +275,33 @@ func onlyPosthookHook(content string) bool {
 		switch {
 		case line == "", strings.HasPrefix(line, "#"):
 			// Blank, the shebang, the marker, a comment: nothing that runs.
-		case strings.Contains(line, " ingest --kind git-commit "), strings.Contains(line, " notes configure "):
-			// The commands of posthook's hook (hookScriptFor).
+		case isHookCommand(line, hookIngestTail), isHookCommand(line, hookNotesTail):
 		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isHookCommand reports whether line is one double-quoted word, the path of
+// the binary as shDoubleQuote writes it, followed by exactly tail.
+func isHookCommand(line, tail string) bool {
+	word, ok := strings.CutSuffix(line, tail)
+	if !ok || len(word) < 3 || word[0] != '"' || word[len(word)-1] != '"' {
+		return false
+	}
+	inner := word[1 : len(word)-1]
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '\\':
+			// An escaped character: skip it. A backslash at the very end
+			// would escape the closing quote.
+			i++
+			if i == len(inner) {
+				return false
+			}
+		case '"', '$', '`':
+			// The word would end here, or run something.
 			return false
 		}
 	}

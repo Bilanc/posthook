@@ -264,6 +264,7 @@ func startLoop(exe string) (int, error) {
 		logFile = nil
 	}
 	cmd := exec.Command(exe, "sync", "--loop", "--service")
+	cmd.Env = loopEnv(os.Environ())
 	detach.Set(cmd)
 	// Not the folder of whoever starts it (a repository, when that is a
 	// hook): Windows does not let a folder be renamed or deleted while a
@@ -284,6 +285,41 @@ func startLoop(exe string) (int, error) {
 	pid := cmd.Process.Pid
 	_ = cmd.Process.Release()
 	return pid, nil
+}
+
+// loopEnv is the environment a sync loop is started with: that of whoever
+// starts it (the installer, an agent's hook, a commit), without the variables
+// that would decide where the loop sends and whether it does.
+//
+// Under launchd and systemd the loop sees none of the user's variables, and
+// config.json alone says where it sends. Here it inherits them, and one that
+// it inherited would go on overriding the file for as long as the loop
+// lives: the endpoint of the installer that started it after `posthook sync
+// --set-endpoint` named another, an "on" after `--set-enabled false`. So
+// those are taken out, and config.json decides them here as well. The
+// installer's team key has no business in a process that stays, either.
+//
+// What can only restrict stays: POSTHOOK_CLOUD_SYNC_MODE, which config.Load
+// lets tighten or pause and never widen, and a POSTHOOK_CLOUD_ENABLED that
+// turns sync off. A variable set for the whole account to hold a machine
+// back therefore holds every loop back.
+func loopEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, value, _ := strings.Cut(kv, "=")
+		// Windows does not tell upper case from lower in a variable's name.
+		switch strings.ToUpper(name) {
+		case "POSTHOOK_API_KEY", "POSTHOOK_CLOUD_ENDPOINT", "POSTHOOK_CLOUD_TOKEN":
+			continue
+		case "POSTHOOK_CLOUD_ENABLED":
+			// The values config.Load reads as on. Any other turns sync off.
+			if value == "1" || value == "true" || value == "TRUE" {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 // stopLoop ends the running sync loop, if there is one, and waits for it to
@@ -353,15 +389,15 @@ func installOnDemand() error {
 }
 
 // Reload replaces the running sync loop with one that has the environment
-// of the caller. The loop reads config.json again before every flush, but
-// its environment is the one it was started with, and an override in it (the
-// installer sets POSTHOOK_CLOUD_SYNC_MODE for an organisation on
-// metadata_only) goes on deciding. Since the new loop may lack a restriction
-// the old one had in its environment, this is only for a caller that was
-// asked to widen: `posthook sync --set-sync-mode full`. It does nothing
-// where launchd or systemd run the loop, where no service is installed, and
-// where no loop is running: the next one starts with the settings as they
-// are then.
+// of the caller. The loop reads config.json again before every flush, and
+// where it sends comes from there alone (loopEnv), but a restriction in the
+// environment it was started with goes on deciding: the installer sets
+// POSTHOOK_CLOUD_SYNC_MODE for an organisation on metadata_only. Since the
+// new loop may lack a restriction the old one had, this is only for a caller
+// that was asked to widen: `posthook sync --set-sync-mode full`. It does
+// nothing where launchd or systemd run the loop, where no service is
+// installed, and where no loop is running: the next one starts with the
+// settings as they are then.
 func Reload() error {
 	if !OnDemand() {
 		return nil

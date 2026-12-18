@@ -277,10 +277,12 @@ func TestTeamRolloutNeedsNoManualStep(t *testing.T) {
 	}
 }
 
-// The installer starts the service with POSTHOOK_CLOUD_SYNC_MODE in its
-// environment when the organisation is on metadata_only, and the loop keeps
-// the environment it was started with. A mode the engineer sets on purpose
-// afterwards has to reach the loop that is running all the same.
+// The loop posthook starts itself inherits the environment of whatever
+// started it, the installer for one. Where it sends and with which key must
+// come from config.json all the same, so that what `posthook sync --set-…`
+// writes reaches the loop that is running. A restriction it inherited stays
+// (the installer sets POSTHOOK_CLOUD_SYNC_MODE for an organisation on
+// metadata_only) until the engineer sets full on purpose.
 func TestSettingTheSyncModeReachesTheRunningService(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the binary")
@@ -308,7 +310,16 @@ func TestSettingTheSyncModeReachesTheRunningService(t *testing.T) {
 		"--set-enabled", "true", "--set-sync-mode", "metadata_only"); code != 0 {
 		t.Fatalf("writing the sync settings exited with %d:\n%s", code, out)
 	}
-	asInstaller := append(append([]string{}, env...), "POSTHOOK_CLOUD_SYNC_MODE=metadata_only")
+	// Started the way an installer starts it, with the installer's
+	// variables still set. The endpoint and the token among them are not the
+	// ones in config.json: requests that went by them would never be seen.
+	asInstaller := append(append([]string{}, env...),
+		"POSTHOOK_CLOUD_SYNC_MODE=metadata_only",
+		"POSTHOOK_API_KEY=installer-key",
+		"POSTHOOK_CLOUD_ENDPOINT="+server.URL+"/elsewhere",
+		"POSTHOOK_CLOUD_TOKEN=stale-key",
+		"POSTHOOK_CLOUD_ENABLED=true",
+	)
 	if out, code := run(t, asInstaller, bin, "service", "install"); code != 0 {
 		t.Fatalf("`posthook service install` exited with %d:\n%s", code, out)
 	}
@@ -342,19 +353,6 @@ func TestSettingTheSyncModeReachesTheRunningService(t *testing.T) {
 		t.Fatalf("a blank --set-sync-mode changed the sync mode:\n%s", data)
 	}
 
-	// Widening, on purpose, from a terminal that has no such variable.
-	if out, code := posthook("sync", "--set-sync-mode", "full"); code != 0 {
-		t.Fatalf("`posthook sync --set-sync-mode full` exited with %d:\n%s", code, out)
-	}
-	var second int
-	if !waitFor(20*time.Second, func() bool {
-		second = loopPID(t, posthook)
-		return second != 0 && second != first
-	}) {
-		t.Fatalf("after `posthook sync --set-sync-mode full` the loop is pid %d, was %d: it was not replaced, so it keeps the mode it was started with", second, first)
-	}
-
-	// The next thing it sends goes out in the mode that was set.
 	repo := filepath.Join(home, "src", "repo")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
@@ -365,15 +363,18 @@ func TestSettingTheSyncModeReachesTheRunningService(t *testing.T) {
 	if out, err := gitInit.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
 	}
-	raw, _ := json.Marshal(map[string]any{
-		"hook_event_name": "UserPromptSubmit", "session_id": "mode", "prompt": promptMarker, "cwd": filepath.ToSlash(repo),
-	})
-	event := exec.Command(bin, "ingest", "--agent", "claude-code")
-	event.Dir = repo
-	event.Env = env
-	event.Stdin = bytes.NewReader(raw)
-	if out, err := event.CombinedOutput(); err != nil {
-		t.Fatalf("the hook command: %v\n%s", err, out)
+	agentEvent := func(session string) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{
+			"hook_event_name": "UserPromptSubmit", "session_id": session, "prompt": promptMarker, "cwd": filepath.ToSlash(repo),
+		})
+		event := exec.Command(bin, "ingest", "--agent", "claude-code")
+		event.Dir = repo
+		event.Env = env
+		event.Stdin = bytes.NewReader(raw)
+		if out, err := event.CombinedOutput(); err != nil {
+			t.Fatalf("the hook command: %v\n%s", err, out)
+		}
 	}
 	t.Cleanup(func() {
 		// The worker the hook started holds files in the scratch home.
@@ -388,12 +389,51 @@ func TestSettingTheSyncModeReachesTheRunningService(t *testing.T) {
 			}
 		}
 	})
+
+	// What the loop sends now goes where config.json says, with the key
+	// that was just set there, and still without content: the loop was not
+	// replaced, and of what it was started with only the restriction counts.
+	agentEvent("before")
 	if !waitFor(90*time.Second, func() bool { return cloud.count() > 0 }) {
-		t.Fatalf("nothing reached the cloud endpoint\nsync.log:\n%s", readOrNote(filepath.Join(home, ".posthook", "sync.log")))
+		t.Fatalf("nothing reached the endpoint in config.json, so the loop still goes by the endpoint it was started with\nsync.log:\n%s",
+			readOrNote(filepath.Join(home, ".posthook", "sync.log")))
 	}
-	for i, req := range cloud.all() {
+	if got := loopPID(t, posthook); got != first {
+		t.Errorf("the loop was replaced before anyone set full (pid %d, now %d)", first, got)
+	}
+	restricted := cloud.all()
+	for i, req := range restricted {
+		if !strings.Contains(req.auth, "test-key-2") {
+			t.Errorf("request %d was sent with %q, not with the key in config.json", i, req.auth)
+		}
+		if req.mode != "metadata_only" {
+			t.Errorf("request %d went out in sync mode %q from a loop started with metadata_only", i, req.mode)
+		}
+		if bytes.Contains(req.body, []byte(promptMarker)) {
+			t.Errorf("request %d carries the prompt in metadata_only mode", i)
+		}
+	}
+
+	// Widening, on purpose, from a terminal that has no such variable.
+	if out, code := posthook("sync", "--set-sync-mode", "full"); code != 0 {
+		t.Fatalf("`posthook sync --set-sync-mode full` exited with %d:\n%s", code, out)
+	}
+	var second int
+	if !waitFor(20*time.Second, func() bool {
+		second = loopPID(t, posthook)
+		return second != 0 && second != first
+	}) {
+		t.Fatalf("after `posthook sync --set-sync-mode full` the loop is pid %d, was %d: it was not replaced, so it keeps the mode it was started with", second, first)
+	}
+
+	// The next thing it sends goes out in the mode that was set.
+	agentEvent("after")
+	if !waitFor(90*time.Second, func() bool { return cloud.count() > len(restricted) }) {
+		t.Fatalf("nothing more reached the cloud endpoint\nsync.log:\n%s", readOrNote(filepath.Join(home, ".posthook", "sync.log")))
+	}
+	for i, req := range cloud.all()[len(restricted):] {
 		if req.mode != "full" {
-			t.Errorf("request %d went out in sync mode %q after the mode was set to full", i, req.mode)
+			t.Errorf("request %d after the mode was set to full went out in sync mode %q", i, req.mode)
 		}
 	}
 }
