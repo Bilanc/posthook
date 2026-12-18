@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ import (
 // installs into a home folder. Here the release is two posthook builds made
 // by this test, the server is the test's own, and the home is a scratch
 // folder. Then `posthook update` to the second build while the first is
-// still running, and `posthook uninstall`.
+// still running, and `posthook uninstall` while the second is.
 //
 // Nothing outside the scratch home is touched, with two exceptions that only
 // run on a GitHub Actions runner, a machine that is thrown away afterwards:
@@ -146,31 +147,12 @@ func TestWindowsInstaller(t *testing.T) {
 			}
 		}
 
-		// A hook that is in the middle of running: posthook waits for its
-		// event on stdin, and Windows keeps the file of a running program
-		// from being overwritten or deleted.
-		hook := exec.Command(exe, "ingest", "--agent", "claude-code")
-		hook.Env = env
-		stdin, err := hook.StdinPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := hook.Start(); err != nil {
-			t.Fatal(err)
-		}
-		hookDone := make(chan error, 1)
-		go func() { hookDone <- hook.Wait() }()
-		stopHook := func() {
-			_ = hook.Process.Kill()
-			_ = stdin.Close()
-			<-hookDone
-		}
-		stopped := false
-		defer func() {
-			if !stopped {
-				stopHook()
-			}
-		}()
+		// Something of posthook's has to be running while the binary under it
+		// is replaced. On a real machine that is the spool worker: a hook
+		// starts it, and it stays for two minutes after the last event.
+		// (A hook command would not do. It ends itself after three seconds,
+		// whatever its input does.)
+		old := startWorker(t, exe, env, home)
 
 		out, code = run(t, installEnv(home, release, "POSTHOOK_NO_MODIFY_PATH=1"), exe, "update", "--version", "0.0.2")
 		t.Logf("update output:\n%s", out)
@@ -180,26 +162,33 @@ func TestWindowsInstaller(t *testing.T) {
 		if got, _ := run(t, env, exe, "version"); !strings.Contains(got, "posthook 0.0.2 ") {
 			t.Fatalf("after the update posthook reports %q, want version 0.0.2\nupdate output:\n%s", got, out)
 		}
-		select {
-		case err := <-hookDone:
-			t.Errorf("the update ended the hook that was running (%v)", err)
-			stopped = true
-		default:
+		if !old.running() {
+			t.Errorf("the update ended the worker that was running (%v)", old.err)
 		}
-		if !stopped {
-			stopHook()
-			stopped = true
+		// The worker still runs the 0.0.1 binary, so Windows cannot have
+		// deleted it: it is there under the name it was moved aside to. If it
+		// is not, this test is no longer replacing a binary that is in use.
+		if aside := filesStarting(binDir, "posthook.exe.old-"); len(aside) == 0 {
+			t.Errorf("a worker runs the old binary, and the update left no binary moved aside")
 		}
-		// The 0.0.1 binary was moved aside while two programs ran from it,
-		// the hook and the update itself. Both have ended now.
+		// The worker ends, and what the update left behind to delete the old
+		// binary gets to do it.
+		old.stop()
 		if left := waitUntilGone(binDir, "posthook.exe.old-", 45*time.Second); len(left) > 0 {
 			t.Errorf("binaries moved aside by the update are still there: %v", left)
 		}
 
+		// An uninstall on a machine where an agent was used a moment ago: a
+		// worker is running, from the binary that is about to be removed and
+		// with the database open that is about to be deleted.
+		current := startWorker(t, exe, env, home)
 		out, code = run(t, env, exe, "uninstall", "--yes")
 		t.Logf("uninstall output:\n%s", out)
 		if code != 0 {
 			t.Errorf("`posthook uninstall --yes` exited with %d", code)
+		}
+		if !current.endsWithin(15 * time.Second) {
+			t.Errorf("the uninstall left the worker running")
 		}
 		if left := waitUntilGone(binDir, "posthook.exe", 45*time.Second); len(left) > 0 {
 			t.Errorf("after the uninstall the binary is still there: %v\nuninstall output:\n%s", left, out)
@@ -434,18 +423,94 @@ func run(t *testing.T, env []string, name string, args ...string) (string, int) 
 	}
 }
 
+// worker is a spool worker that this test started.
+type worker struct {
+	cmd    *exec.Cmd
+	exited chan struct{} // closed once the process has ended
+	err    error         // how it ended; read it only after exited is closed
+}
+
+// startWorker starts posthook's spool worker and returns once it is up:
+// when it holds its lock, which is when its process id is in the lock file.
+// --managed takes away the two minutes after which a worker with nothing to
+// do ends itself, so that only this test or posthook ends it. The worker is
+// stopped when the test is over, if it is still running then.
+func startWorker(t *testing.T, exe string, env []string, home string) *worker {
+	t.Helper()
+	cmd := exec.Command(exe, "worker", "--managed")
+	cmd.Env = env
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	w := &worker{cmd: cmd, exited: make(chan struct{})}
+	go func() {
+		w.err = cmd.Wait()
+		close(w.exited)
+	}()
+	t.Cleanup(w.stop)
+
+	lock := filepath.Join(home, ".posthook", "worker.lock")
+	pid := strconv.Itoa(cmd.Process.Pid)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if data, _ := os.ReadFile(lock); strings.TrimSpace(string(data)) == pid {
+			return w
+		}
+		if !w.running() {
+			t.Fatalf("the worker ended as soon as it was started (%v)", w.err)
+		}
+		if time.Now().After(deadline) {
+			data, err := os.ReadFile(lock)
+			t.Fatalf("the worker (pid %s) did not take its lock within 30s; %s holds %q (%v)", pid, lock, data, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (w *worker) running() bool {
+	select {
+	case <-w.exited:
+		return false
+	default:
+		return true
+	}
+}
+
+// endsWithin reports whether the worker has ended, waiting up to wait for it.
+func (w *worker) endsWithin(wait time.Duration) bool {
+	select {
+	case <-w.exited:
+		return true
+	case <-time.After(wait):
+		return false
+	}
+}
+
+// stop ends the worker, if it is still running, and waits for it to be gone.
+func (w *worker) stop() {
+	_ = w.cmd.Process.Kill()
+	<-w.exited
+}
+
+// filesStarting lists the files in dir whose name starts with prefix,
+// whatever the case of the letters.
+func filesStarting(dir, prefix string) []string {
+	var names []string
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(strings.ToLower(e.Name()), prefix) {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
 // waitUntilGone waits for dir to hold no file whose name starts with prefix,
 // and returns the ones still there when the wait is over.
 func waitUntilGone(dir, prefix string, wait time.Duration) []string {
 	deadline := time.Now().Add(wait)
 	for {
-		var left []string
-		entries, _ := os.ReadDir(dir)
-		for _, e := range entries {
-			if strings.HasPrefix(strings.ToLower(e.Name()), prefix) {
-				left = append(left, e.Name())
-			}
-		}
+		left := filesStarting(dir, prefix)
 		if len(left) == 0 || time.Now().After(deadline) {
 			return left
 		}
