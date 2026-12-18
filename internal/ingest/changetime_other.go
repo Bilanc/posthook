@@ -1,4 +1,4 @@
-//go:build !darwin && !linux
+//go:build !darwin && !linux && !windows
 
 package ingest
 
@@ -10,4 +10,4 @@ import (
 // changedAt is when a file last changed; see the darwin file. Where the
 // status change time cannot be read the answer is "not known", and a look
 // reads the file every time.
-func changedAt(os.FileInfo) (at time.Time, ok bool) { return time.Time{}, false }
+func changedAt(string, os.FileInfo) (at time.Time, ok bool) { return time.Time{}, false }
