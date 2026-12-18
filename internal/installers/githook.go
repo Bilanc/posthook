@@ -110,15 +110,12 @@ func InstallGlobalGitTemplate(binaryPath string) (Result, error) {
 // `posthook track` for existing repos where the global template's auto-install
 // won't kick in.
 func InstallRepoHook(repoPath, binaryPath string) (Result, error) {
-	gitDir := gitx.Run(repoPath, "rev-parse", "--git-dir")
-	if gitDir == "" {
+	// The common git directory, not the worktree's own: git runs a linked
+	// worktree's hooks from the repository it belongs to.
+	hookPath, ok := repoHookPath(repoPath)
+	if !ok {
 		return Result{}, fmt.Errorf("%s does not appear to be a git repo", repoPath)
 	}
-	absGitDir := gitDir
-	if !filepath.IsAbs(absGitDir) {
-		absGitDir = filepath.Join(repoPath, gitDir)
-	}
-	hookPath := filepath.Join(absGitDir, "hooks", "post-commit")
 	hookChanged, err := writeHookFile(hookPath, binaryPath)
 	if err != nil {
 		return Result{}, err
@@ -133,6 +130,9 @@ func InstallRepoHook(repoPath, binaryPath string) (Result, error) {
 	}
 	if notesChanged {
 		parts = append(parts, "notes transport configured")
+	}
+	if hooksPathSet(repoPath) {
+		parts = append(parts, "but core.hooksPath is set for this repo, so git runs the hooks in that directory and not this one")
 	}
 	return Result{
 		Changed: hookChanged || notesChanged,

@@ -14,9 +14,11 @@ import (
 
 	"github.com/bilanc/posthook/internal/config"
 	"github.com/bilanc/posthook/internal/detach"
+	"github.com/bilanc/posthook/internal/filelock"
 	"github.com/bilanc/posthook/internal/ingest"
 	"github.com/bilanc/posthook/internal/logx"
 	"github.com/bilanc/posthook/internal/paths"
+	"github.com/bilanc/posthook/internal/service"
 	"github.com/bilanc/posthook/internal/spool"
 	"github.com/bilanc/posthook/internal/store"
 
@@ -38,6 +40,11 @@ const (
 	// the daily retention prune is due. The store gates the prune itself to
 	// once per 24h, so the check is a single small SELECT.
 	workerRetentionInterval = 1 * time.Hour
+
+	// syncServiceInterval is how often the worker checks that the background
+	// sync loop is running, on a system where posthook keeps it running
+	// itself (Windows; see service.Ensure). The check opens one file.
+	syncServiceInterval = 30 * time.Second
 )
 
 func workerLockPath() string { return filepath.Join(paths.PosthookDir(), "worker.lock") }
@@ -76,11 +83,11 @@ func runWorker(managed bool) error {
 		return err
 	}
 	defer lockFile.Close()
-	if err := tryLockFile(lockFile); err != nil {
+	if err := filelock.TryLock(lockFile); err != nil {
 		logx.Debugf("worker: another instance is running, exiting")
 		return nil
 	}
-	defer unlockFile(lockFile)
+	defer filelock.Unlock(lockFile)
 	// Record our pid in the lock file so `posthook uninstall` can signal us.
 	// The lock is the real guard; the pid is advisory and only read while
 	// the lock is held.
@@ -98,11 +105,21 @@ func runWorker(managed bool) error {
 	pruneIfDue()
 	lastPruneCheck := time.Now()
 
+	// On Windows nothing but posthook starts the sync loop. A worker runs
+	// whenever there is something new to sync, so it is the one to see to it
+	// that the loop is up: after a sign-in, an update, or the loop ending.
+	service.Ensure()
+	lastSyncServiceCheck := time.Now()
+
 	lastWork := time.Now()
 	for {
 		if managed && time.Since(lastPruneCheck) >= workerRetentionInterval {
 			pruneIfDue()
 			lastPruneCheck = time.Now()
+		}
+		if time.Since(lastSyncServiceCheck) >= syncServiceInterval {
+			service.Ensure()
+			lastSyncServiceCheck = time.Now()
 		}
 
 		n, err := spool.Drain(ingest.ProcessAgentEnvelope)
@@ -249,10 +266,10 @@ func workerRunning() bool {
 		return false
 	}
 	defer f.Close()
-	if err := tryLockFile(f); err != nil {
+	if err := filelock.TryLock(f); err != nil {
 		return true // someone else holds it
 	}
-	_ = unlockFile(f)
+	_ = filelock.Unlock(f)
 	return false
 }
 
@@ -270,10 +287,10 @@ func ensureWorker() {
 		return
 	}
 	defer f.Close()
-	if err := tryLockFile(f); err != nil {
+	if err := filelock.TryLock(f); err != nil {
 		return // worker already running
 	}
-	_ = unlockFile(f)
+	_ = filelock.Unlock(f)
 
 	spawnWorker()
 }

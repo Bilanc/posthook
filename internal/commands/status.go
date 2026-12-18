@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/bilanc/posthook/internal/config"
+	"github.com/bilanc/posthook/internal/installers"
+	"github.com/bilanc/posthook/internal/service"
 	"github.com/bilanc/posthook/internal/spool"
 	"github.com/bilanc/posthook/internal/store"
 
@@ -55,6 +57,7 @@ func runStatus() error {
 	printIngestQueue()
 
 	printShadowHealth(CheckShadowHealth())
+	printCommitCapture(db)
 
 	rows, err := db.Query(`
 		SELECT agent_slug, COUNT(*) AS n
@@ -233,6 +236,14 @@ func printCloudSyncLine() {
 		return
 	}
 	fmt.Printf("  cloud sync:   on → %s, %s\n", orDash(cfg.Cloud.Endpoint), describeSyncMode(cfg.Cloud))
+	// Where posthook keeps the sync loop running itself (Windows), nothing
+	// else on the machine shows whether it is: no launchctl, no systemctl.
+	if service.OnDemand() {
+		fmt.Printf("  sync service: %s\n", service.Status())
+		if !service.Installed() && len(service.LoopPIDs()) == 0 {
+			fmt.Println("                Rows are only sent when you run `posthook sync`. Keep them going with: posthook service install")
+		}
+	}
 }
 
 // printIngestQueue surfaces the async ingest path: agent hooks drop events in
@@ -257,6 +268,40 @@ func printIngestQueue() {
 			fmt.Println("  ⚠ Events are queued but no worker is draining them. A worker auto-starts")
 			fmt.Println("    on the next agent tool call, or start one now: posthook worker")
 		}
+	}
+	fmt.Println()
+}
+
+// printCommitCapture says, where commits are captured by the per-repo hook
+// alone (Windows: no git shadow), which of the repositories posthook knows
+// have that hook, and for the ones that do not, why. Those still get their
+// commits recorded at the end of an agent's turn, but not as they are made.
+func printCommitCapture(db *store.DB) {
+	if !installers.AutoTrackEnabled() {
+		return
+	}
+	roots, err := existingRepos(db)
+	if err != nil {
+		return
+	}
+	type untracked struct{ root, why string }
+	var left []untracked
+	tracked := 0
+	for _, root := range roots {
+		state := installers.RepoTrackState(root)
+		if state.Tracked() {
+			tracked++
+			continue
+		}
+		left = append(left, untracked{root, state.Reason()})
+	}
+	fmt.Println("Commit capture (post-commit hook):")
+	fmt.Printf("  in %d of %d known repo(s); a repo gets it the first time an agent works in it\n", tracked, len(roots))
+	for _, u := range left {
+		fmt.Printf("  not in %s: %s\n", tildify(u.root), u.why)
+	}
+	if len(left) > 0 {
+		fmt.Println("  Without the hook, commits are recorded when an agent's turn ends, not when they are made.")
 	}
 	fmt.Println()
 }

@@ -30,6 +30,9 @@
 #   POSTHOOK_CLOUD_SYNC_MODE  full (default) or metadata_only. The team link
 #                           bakes in the org's setting; metadata_only keeps
 #                           prompts, code and tool output on this machine.
+#                           It can tighten a machine and never widens one:
+#                           "full" leaves a machine that is already set to
+#                           metadata_only as it is (see the note in step 1).
 #   POSTHOOK_ENGINEER_EMAIL work email to attribute sessions to (skips the prompt)
 #   POSTHOOK_ENGINEER_NAME  display name to go with the email
 #   POSTHOOK_VERSION        pin a release, e.g. 0.1.0 (default: latest)
@@ -117,6 +120,22 @@ verify_sha256 "$tmp/$asset" "$tmp/checksums.txt"
 tar -xzf "$tmp/$asset" -C "$tmp"
 [ -f "$tmp/posthook" ] || die "release archive did not contain a posthook binary"
 
+# The sync mode this run sets, if any. The installer never widens a machine:
+# POSTHOOK_CLOUD_SYNC_MODE=full is not written. `posthook update` runs this
+# script with the environment of whatever terminal it is typed in, and a
+# terminal that still has the team install's variables exported would
+# otherwise switch a machine that was set to metadata_only (by its org, by
+# the server's answer, or by the engineer) back to sending prompts and code.
+# "full" is what a machine with no mode set does anyway, so on a fresh
+# machine nothing is lost. Widening is done on purpose, on the machine:
+# posthook sync --set-sync-mode full.
+# The value is read the way posthook reads it: spaces and capitals forgiven.
+SYNC_MODE="${POSTHOOK_CLOUD_SYNC_MODE:-}"
+case "$(printf '%s' "$SYNC_MODE" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')" in
+  full) SYNC_MODE=""; SYNC_MODE_KEPT=1 ;;
+  *) SYNC_MODE_KEPT="" ;;
+esac
+
 # A team policy of metadata-only is written BEFORE the binary swap, using the
 # freshly downloaded binary. The sync daemon from an earlier install watches
 # the binary on disk and relaunches on the new one the instant it lands,
@@ -124,11 +143,11 @@ tar -xzf "$tmp/$asset" -C "$tmp"
 # afterwards, that first relaunch could flush a batch in full mode. Doing it
 # here also means a release that predates --set-sync-mode fails before
 # anything on the machine has changed.
-if [ -n "${POSTHOOK_API_KEY:-}" ] && [ -n "${POSTHOOK_CLOUD_SYNC_MODE:-}" ]; then
+if [ -n "${POSTHOOK_API_KEY:-}" ] && [ -n "$SYNC_MODE" ]; then
   endpoint="${POSTHOOK_CLOUD_ENDPOINT:-$DEFAULT_ENDPOINT}"
-  info "Configuring cloud sync -> $endpoint (sync mode: $POSTHOOK_CLOUD_SYNC_MODE)"
-  "$tmp/posthook" sync --set-endpoint "$endpoint" --set-token "$POSTHOOK_API_KEY" --set-enabled true --set-sync-mode "$POSTHOOK_CLOUD_SYNC_MODE" || {
-    warn "posthook $ver does not support --set-sync-mode $POSTHOOK_CLOUD_SYNC_MODE. Nothing was installed or changed."
+  info "Configuring cloud sync -> $endpoint (sync mode: $SYNC_MODE)"
+  "$tmp/posthook" sync --set-endpoint "$endpoint" --set-token "$POSTHOOK_API_KEY" --set-enabled true --set-sync-mode "$SYNC_MODE" || {
+    warn "posthook $ver does not support --set-sync-mode $SYNC_MODE. Nothing was installed or changed."
     warn "Install a newer release (unset POSTHOOK_VERSION) or ask your admin."
     exit 1
   }
@@ -155,13 +174,17 @@ fi
 # ---------------------------------------------------------------------------
 # 3. Configure cloud sync (only with a team key)
 # ---------------------------------------------------------------------------
-# (With POSTHOOK_CLOUD_SYNC_MODE set this already happened in step 1, before
-# the binary swap — see the note there.)
-if [ -n "${POSTHOOK_API_KEY:-}" ] && [ -z "${POSTHOOK_CLOUD_SYNC_MODE:-}" ]; then
+# (With a sync mode to set this already happened in step 1, before the binary
+# swap — see the note there.)
+if [ -n "${POSTHOOK_API_KEY:-}" ] && [ -z "$SYNC_MODE" ]; then
   endpoint="${POSTHOOK_CLOUD_ENDPOINT:-$DEFAULT_ENDPOINT}"
   info ""
   info "Configuring cloud sync -> $endpoint"
   "$BIN" sync --set-endpoint "$endpoint" --set-token "$POSTHOOK_API_KEY" --set-enabled true
+  if [ -n "$SYNC_MODE_KEPT" ]; then
+    info "Sync mode: left as it is on this machine (full, unless it was set to metadata_only)."
+    info "  To widen it on purpose: posthook sync --set-sync-mode full"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

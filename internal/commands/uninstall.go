@@ -363,6 +363,11 @@ func (p uninstallPlan) execute() error {
 			}
 		}
 		if p.drainFirst() {
+			// Ingesting an event from a repository posthook has not seen
+			// yet would, on Windows, put the post-commit hook into it, just
+			// before the hooks are taken out of the repositories listed
+			// earlier.
+			ingest.StopTracking()
 			n, err := spool.Drain(ingest.ProcessAgentEnvelope)
 			if err != nil {
 				drainErr = err

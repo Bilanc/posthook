@@ -63,12 +63,33 @@ jobs:
       - name: Test (terminal prompts and binaries moved aside)
         run: go test -v -run "TestConfirm|TestPromptIdentity|TestOldBinaries|TestAfterExitScript|TestRemoveAfterExit" ./internal/commands/
 
+      # What a team rollout rests on, package by package. The background
+      # sync service: on Windows posthook starts the sync loop itself and
+      # keeps it to one instance with a lock file, so the package's tests
+      # start, find, replace and end real processes.
+      - name: Test (background sync service)
+        run: go test -timeout 10m -v ./internal/service/...
+
+      # The post-commit hook a repository gets the first time an agent event
+      # comes from it: where it is written, what is left alone (a hook that is
+      # not posthook's, core.hooksPath), and that Git for Windows runs it on a
+      # real commit. Of installers and ingest, only the tests of this.
+      - name: Test (existing repositories are tracked by themselves)
+        run: >-
+          go test -timeout 10m -v
+          -run "TestTrackRepo|TestACommitRunsTheHook|TestAutoTrack|TestAnAgentEvent|TestAHookNever|TestNothingIsTracked"
+          ./internal/installers/ ./internal/ingest/
+
       # The command as a user runs it. This is where install.ps1 is run for
       # real: an install from a release this test builds and serves itself,
       # under the execution policy a new Windows machine has, then an update
-      # while posthook is running, then an uninstall. -v prints what each of
-      # them shows the user.
-      - name: Test (the binary and the Windows installer)
+      # while posthook is running, then an uninstall. A team install is run
+      # the same way: it has to leave the machine syncing with nothing started
+      # by hand, keep its sync mode through `posthook update`, and stop at the
+      # uninstall. And with the binary alone: an agent event in a repository
+      # that had no hook, a commit there, and that commit arriving at a cloud
+      # endpoint the test serves. -v prints what each of them shows the user.
+      - name: Test (the binary, the Windows installer and a team rollout)
         run: go test -timeout 20m -v ./cmd/posthook/...
 
       # The whole suite, to see what still fails on Windows. It does not

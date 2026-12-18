@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bilanc/posthook/internal/config"
+	"github.com/bilanc/posthook/internal/service"
 	"github.com/bilanc/posthook/internal/spool"
 	"github.com/bilanc/posthook/internal/store"
 	pksync "github.com/bilanc/posthook/internal/sync"
@@ -174,6 +176,19 @@ func flushOnce() error {
 }
 
 func runSyncLoop() error {
+	// On Windows there is one loop at a time, and it says which process it
+	// is (service.HoldLoop): that is how the background sync service is kept
+	// to one instance there, and how it is found again to be stopped.
+	release, err := service.HoldLoop()
+	if errors.Is(err, service.ErrLoopRunning) {
+		fmt.Printf("sync loop: one is already running (%s) — nothing to start\n", service.Status())
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	db, err := store.Open()
 	if err != nil {
 		return err
@@ -195,7 +210,9 @@ func runSyncLoop() error {
 	// upgrade it would keep flushing the old sync schema — tables added since
 	// (e.g. session_prompts) silently never sync. Watch the binary on disk and
 	// exit non-zero when it changes: launchd (KeepAlive) and systemd
-	// (Restart=on-failure) both relaunch us on the new version.
+	// (Restart=on-failure) both relaunch us on the new version, and on
+	// Windows the installer or the next hook starts the loop again
+	// (service.Ensure).
 	binaryChanged := watchBinary()
 
 	loop := &syncLoopState{db: db}
@@ -207,7 +224,7 @@ func runSyncLoop() error {
 			return nil
 		case <-tick.C:
 			if binaryChanged() {
-				fmt.Println("sync loop: posthook binary was upgraded — exiting so the service supervisor restarts on the new version")
+				fmt.Println("sync loop: posthook binary was upgraded — exiting so the loop is started again on the new version")
 				os.Exit(1)
 			}
 			loop.tick()

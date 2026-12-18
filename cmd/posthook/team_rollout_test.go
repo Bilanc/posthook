@@ -1,0 +1,457 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// What a team install has to leave behind on a Windows machine, with the
+// real binary and nothing done by hand after `posthook service install`
+// (which the installer runs):
+//
+//   - a sync loop that is running, and that comes back by itself after it
+//     ends, as it does at every sign-out;
+//   - a repository that was cloned before posthook was installed getting the
+//     post-commit hook when an agent first works in it, so that a commit made
+//     there is recorded as it is made;
+//   - that commit reaching the cloud endpoint, in the sync mode that was set.
+//
+// The cloud endpoint is this test's own server, the home folder is a scratch
+// one, and the repository is made here.
+//
+// On Windows this runs posthook as it is. On macOS and Linux, where launchd
+// and systemd run the loop and the git shadow sees commits, the two Windows
+// mechanisms are switched on through the environment, so that the same path
+// through the code can be run on a developer's machine; launchctl and
+// systemctl are replaced by stand-ins that fail the test if anything calls
+// them.
+func TestTeamRolloutNeedsNoManualStep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the binary")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git on PATH")
+	}
+	bin := filepath.Join(t.TempDir(), "posthook")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v: %s", err, out)
+	}
+
+	home := rolloutHome(t)
+	env, supervisorCalls := rolloutEnv(t, home)
+	posthook := func(args ...string) (string, int) {
+		t.Helper()
+		return run(t, env, bin, args...)
+	}
+	// Whatever this test leaves running is stopped before the scratch home
+	// is removed (cleanups run last-first, and rolloutHome's came first).
+	workerLock := filepath.Join(home, ".posthook", "worker.lock")
+	// A lock file keeps the id of a process that has ended. Each process is
+	// ended once, so that an id the system has given to another program in
+	// the meantime is never touched.
+	ended := map[int]bool{}
+	end := func(pid int) {
+		if pid <= 1 || ended[pid] {
+			return
+		}
+		ended[pid] = true
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Kill()
+			_ = p.Release()
+		}
+	}
+	endWorker := func() {
+		data, err := os.ReadFile(workerLock)
+		if err != nil {
+			return
+		}
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
+			end(pid)
+		}
+	}
+	t.Cleanup(func() {
+		// `service uninstall` ends the loop itself, and only one that holds
+		// its lock.
+		posthook("service", "uninstall")
+		endWorker()
+	})
+
+	cloud := newFakeCloud()
+	server := httptest.NewServer(cloud)
+	defer server.Close()
+
+	// A clone from before posthook: a repository with history and no hook.
+	repo := filepath.Join(home, "src", "existing-clone")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	commit := func(file string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, file), []byte(fileContentMarker+" in "+file+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git("add", file)
+		git("commit", "-q", "-m", "add "+file)
+		return git("rev-parse", "HEAD")
+	}
+	git("init", "-q")
+	git("config", "user.email", "dev@example.com")
+	git("config", "user.name", "Dev Example")
+	commit("before-posthook.txt")
+	hook := filepath.Join(repo, ".git", "hooks", "post-commit")
+	if _, err := os.Stat(hook); !os.IsNotExist(err) {
+		t.Fatalf("the repository has a post-commit hook before posthook was set up: %v", err)
+	}
+
+	// What the installer does with a team key: the sync settings, then the
+	// service.
+	if out, code := posthook("sync", "--set-endpoint", server.URL+"/cloud", "--set-token", "test-key",
+		"--set-enabled", "true", "--set-sync-mode", "metadata_only"); code != 0 {
+		t.Fatalf("writing the sync settings exited with %d:\n%s", code, out)
+	}
+	out, code := posthook("service", "install")
+	t.Logf("`posthook service install`:\n%s", out)
+	if code != 0 {
+		t.Fatalf("`posthook service install` exited with %d", code)
+	}
+	firstLoop := loopPID(t, posthook)
+	if firstLoop == 0 {
+		t.Fatalf("after `posthook service install` no sync loop is running")
+	}
+	// There is one loop: a second, started by hand, ends at once.
+	if out, code := posthook("sync", "--loop"); code != 0 || !strings.Contains(out, "already running") {
+		t.Errorf("a second `posthook sync --loop` exited with %d and said:\n%s", code, out)
+	}
+	if got := loopPID(t, posthook); got != firstLoop {
+		t.Errorf("the second loop replaced the first (pid %d, now %d)", firstLoop, got)
+	}
+
+	// An agent works in the repository: the hook command, as the agent runs
+	// it, with the event on stdin.
+	agentEvent := func(payload map[string]any) {
+		t.Helper()
+		payload["cwd"] = filepath.ToSlash(repo)
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bin, "ingest", "--agent", "claude-code")
+		cmd.Dir = repo
+		cmd.Env = env
+		cmd.Stdin = bytes.NewReader(raw)
+		var stdout bytes.Buffer
+		cmd.Stdout = &stdout
+		if err := cmd.Run(); err != nil || stdout.Len() != 0 {
+			t.Fatalf("the hook command: %v, printed %q", err, stdout.String())
+		}
+	}
+	agentEvent(map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "rollout", "prompt": promptMarker})
+	if !waitFor(45*time.Second, func() bool { return fileExists(hook) }) {
+		t.Fatalf("an agent event came from the repository and it still has no post-commit hook\nworker.log:\n%s",
+			readOrNote(filepath.Join(home, ".posthook", "worker.log")))
+	}
+	if data, _ := os.ReadFile(hook); !strings.Contains(string(data), "# posthook v") {
+		t.Fatalf("the hook is not posthook's:\n%s", data)
+	}
+
+	// A commit, made the way the engineer makes it. git runs the hook.
+	first := commit("after-posthook.txt")
+	if !waitFor(90*time.Second, func() bool { return cloud.hasCommit(first) }) {
+		t.Fatalf("the commit %s did not reach the cloud endpoint within 90s (%d request(s) received)\nsync.log:\n%s",
+			first, cloud.count(), readOrNote(filepath.Join(home, ".posthook", "sync.log")))
+	}
+
+	// After a sign-out nothing of posthook's is running. The next agent
+	// event starts a worker, and the worker starts the loop.
+	endWorker()
+	end(firstLoop)
+	if !waitFor(15*time.Second, func() bool { return loopPID(t, posthook) == 0 }) {
+		t.Fatalf("the sync loop (pid %d) is still reported as running after it was ended", firstLoop)
+	}
+	if out, _ := posthook("service", "status"); !strings.Contains(out, "installed, not running now") {
+		t.Errorf("`posthook service status` with the loop ended says:\n%s", out)
+	}
+	agentEvent(map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "rollout", "prompt": promptMarker})
+	var secondLoop int
+	if !waitFor(45*time.Second, func() bool { secondLoop = loopPID(t, posthook); return secondLoop != 0 }) {
+		t.Fatalf("an agent event did not start the sync loop again\nworker.log:\n%s",
+			readOrNote(filepath.Join(home, ".posthook", "worker.log")))
+	}
+	if secondLoop == firstLoop {
+		t.Errorf("the loop that was ended (pid %d) is reported as running", firstLoop)
+	}
+
+	// The same from a commit alone: an engineer who commits before any agent
+	// has run since the sign-in.
+	endWorker()
+	end(secondLoop)
+	if !waitFor(15*time.Second, func() bool { return loopPID(t, posthook) == 0 }) {
+		t.Fatalf("the sync loop (pid %d) is still reported as running after it was ended", secondLoop)
+	}
+	second := commit("after-sign-in.txt")
+	if !waitFor(45*time.Second, func() bool { return loopPID(t, posthook) != 0 }) {
+		t.Fatalf("a commit did not start the sync loop again")
+	}
+	if !waitFor(90*time.Second, func() bool { return cloud.hasCommit(second) }) {
+		t.Fatalf("the commit %s, made with no loop running, did not reach the cloud endpoint within 90s\nsync.log:\n%s",
+			second, readOrNote(filepath.Join(home, ".posthook", "sync.log")))
+	}
+
+	// Nothing more left the machine than the sync mode allows: every batch
+	// went out as metadata only, with the team's key, and neither the prompt
+	// nor the file's text is in any of them.
+	for i, req := range cloud.all() {
+		if req.auth != "Bearer test-key" {
+			t.Errorf("request %d: Authorization %q", i, req.auth)
+		}
+		if req.mode != "metadata_only" {
+			t.Errorf("request %d went out in sync mode %q, want metadata_only", i, req.mode)
+		}
+		for _, secret := range []string{promptMarker, fileContentMarker} {
+			if bytes.Contains(req.body, []byte(secret)) {
+				t.Errorf("request %d carries %q, which metadata_only keeps on the machine", i, secret)
+			}
+		}
+	}
+	if !cloud.hasTable("events") {
+		t.Errorf("no agent event reached the cloud endpoint")
+	}
+	if data, err := os.ReadFile(filepath.Join(home, ".posthook", "config.json")); err != nil || !strings.Contains(string(data), "metadata_only") {
+		t.Errorf("config.json no longer says metadata_only (%v):\n%s", err, data)
+	}
+
+	// Taking the service out stops the loop, and nothing starts it again.
+	if out, code := posthook("service", "uninstall"); code != 0 {
+		t.Fatalf("`posthook service uninstall` exited with %d:\n%s", code, out)
+	}
+	if got := loopPID(t, posthook); got != 0 {
+		t.Fatalf("after `posthook service uninstall` the sync loop is still running (pid %d)", got)
+	}
+	endWorker()
+	agentEvent(map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": "rollout", "prompt": promptMarker})
+	commit("after-service-uninstall.txt")
+	if waitFor(5*time.Second, func() bool { return loopPID(t, posthook) != 0 }) {
+		t.Errorf("with the service uninstalled, an agent event or a commit started a sync loop")
+	}
+	if out, _ := posthook("service", "status"); !strings.Contains(out, "not installed") {
+		t.Errorf("`posthook service status` after the uninstall says:\n%s", out)
+	}
+
+	if calls, _ := os.ReadFile(supervisorCalls); len(calls) > 0 {
+		t.Errorf("launchctl or systemctl was called, though posthook runs the loop itself here:\n%s", calls)
+	}
+}
+
+// promptMarker and fileContentMarker are text that must stay on the machine
+// in metadata_only mode: what the engineer typed, and what is in the file.
+const (
+	promptMarker      = "ROLLOUT-TEST-PROMPT-TEXT"
+	fileContentMarker = "ROLLOUT-TEST-FILE-CONTENT"
+)
+
+// rolloutHome is a home folder for the test, removed with some patience: a
+// program that has just ended can hold a file a moment longer on Windows.
+func rolloutHome(t *testing.T) string {
+	t.Helper()
+	home, err := os.MkdirTemp("", "posthook-rollout-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if real, err := filepath.EvalSymlinks(home); err == nil {
+		home = real
+	}
+	t.Cleanup(func() {
+		var err error
+		for i := 0; i < 20; i++ {
+			if err = os.RemoveAll(home); err == nil {
+				return
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		t.Errorf("something still holds files in the scratch home: %v", err)
+	})
+	for _, dir := range []string{".claude", ".posthook", filepath.Join("AppData", "Roaming")} {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return home
+}
+
+// rolloutEnv is this process's environment with home as the home folder and
+// nothing in it that points posthook, git or an agent somewhere else. Off
+// Windows it also switches on the two mechanisms Windows uses, and puts
+// stand-ins for launchctl, systemctl and loginctl first on PATH; the file it
+// returns lists every call to one of them.
+func rolloutEnv(t *testing.T, home string) (env []string, supervisorCalls string) {
+	t.Helper()
+	replaced := map[string]bool{
+		"HOME": true, "USERPROFILE": true, "APPDATA": true,
+		"GIT_CONFIG_GLOBAL": true, "XDG_CONFIG_HOME": true, "PI_CODING_AGENT_DIR": true, "COPILOT_HOME": true,
+		"GIT_DIR": true, "GIT_WORK_TREE": true, "GIT_INDEX_FILE": true,
+	}
+	path := os.Getenv("PATH")
+	for _, kv := range os.Environ() {
+		name := strings.ToUpper(strings.SplitN(kv, "=", 2)[0])
+		if replaced[name] || name == "PATH" || strings.HasPrefix(name, "POSTHOOK_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"HOME="+home,
+		"USERPROFILE="+home,
+		"APPDATA="+filepath.Join(home, "AppData", "Roaming"),
+		"GIT_CONFIG_GLOBAL="+filepath.Join(home, ".gitconfig"),
+		"POSTHOOK_DASH_AUTOSTART=0",
+		// A `git` that is an installed posthook's shadow passes straight
+		// through: the test's commits are not that install's to record.
+		"POSTHOOK_BYPASS=1",
+	)
+	supervisorCalls = filepath.Join(home, "supervisor-calls.txt")
+	if runtime.GOOS != "windows" {
+		stand := filepath.Join(home, "stand-ins")
+		if err := os.MkdirAll(stand, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		script := "#!/bin/sh\necho \"$0 $*\" >> '" + supervisorCalls + "'\nexit 1\n"
+		for _, name := range []string{"launchctl", "systemctl", "loginctl"} {
+			if err := os.WriteFile(filepath.Join(stand, name), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path = stand + string(os.PathListSeparator) + path
+		env = append(env, "POSTHOOK_SERVICE=on-demand", "POSTHOOK_AUTO_TRACK=1")
+	}
+	return append(env, "PATH="+path), supervisorCalls
+}
+
+var runningLoop = regexp.MustCompile(`running \(pid (\d+)\)`)
+
+// loopPID is the sync loop `posthook service status` reports as running, or
+// 0 when it reports none.
+func loopPID(t *testing.T, posthook func(...string) (string, int)) int {
+	t.Helper()
+	out, code := posthook("service", "status")
+	if code != 0 {
+		t.Fatalf("`posthook service status` exited with %d:\n%s", code, out)
+	}
+	m := runningLoop.FindStringSubmatch(out)
+	if m == nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(m[1])
+	return pid
+}
+
+// waitFor polls done until it is true or the time is up, and says which.
+func waitFor(limit time.Duration, done func() bool) bool {
+	deadline := time.Now().Add(limit)
+	for {
+		if done() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func readOrNote(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "(" + err.Error() + ")"
+	}
+	return string(data)
+}
+
+// fakeCloud stands in for the cloud ingest endpoint and keeps what it is
+// sent.
+type fakeCloud struct {
+	mu       sync.Mutex
+	requests []cloudRequest
+}
+
+type cloudRequest struct {
+	auth, mode string
+	body       []byte
+	tables     map[string][]map[string]any
+}
+
+func newFakeCloud() *fakeCloud { return &fakeCloud{} }
+
+func (c *fakeCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/cloud/posthook/ingest" {
+		http.NotFound(w, r)
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	var payload struct {
+		Tables map[string][]map[string]any `json:"tables"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	c.mu.Lock()
+	c.requests = append(c.requests, cloudRequest{
+		auth: r.Header.Get("Authorization"), mode: r.Header.Get("X-Posthook-Sync-Mode"),
+		body: body, tables: payload.Tables,
+	})
+	c.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"ok":true}`))
+}
+
+func (c *fakeCloud) all() []cloudRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]cloudRequest(nil), c.requests...)
+}
+
+func (c *fakeCloud) count() int { return len(c.all()) }
+
+func (c *fakeCloud) hasTable(name string) bool {
+	for _, req := range c.all() {
+		if len(req.tables[name]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *fakeCloud) hasCommit(sha string) bool {
+	for _, req := range c.all() {
+		for _, row := range req.tables["commits"] {
+			if got, _ := row["sha"].(string); got == sha {
+				return true
+			}
+		}
+	}
+	return false
+}

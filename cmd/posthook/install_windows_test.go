@@ -7,7 +7,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -32,10 +31,15 @@ import (
 // folder. Then `posthook update` to the second build while the first is
 // still running, and `posthook uninstall` while the second is.
 //
-// Nothing outside the scratch home is touched, with two exceptions that only
-// run on a GitHub Actions runner, a machine that is thrown away afterwards:
-// the user PATH in the registry, and a team install, which asks for a
-// background service.
+// A team install is run the same way: it has to leave the machine syncing
+// with nothing done by hand, an update has to keep it syncing and keep its
+// sync mode, and an uninstall has to stop it.
+//
+// Nothing outside the scratch home is touched, with one exception that only
+// runs on a GitHub Actions runner, a machine that is thrown away afterwards:
+// the user PATH in the registry. The background sync service of a team
+// install registers nothing with Windows; all there is of it is in the
+// scratch home.
 func TestWindowsInstaller(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the binary twice")
@@ -58,6 +62,9 @@ func TestWindowsInstaller(t *testing.T) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write(script)
 	})
+	// The cloud endpoint a team install syncs to.
+	cloud := newFakeCloud()
+	mux.Handle("/cloud/", cloud)
 	mux.Handle("/", http.FileServer(http.Dir(dist)))
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -357,34 +364,162 @@ func TestWindowsInstaller(t *testing.T) {
 		}
 	})
 
-	t.Run("a team install writes the sync settings and the identity", func(t *testing.T) {
-		if !onThrowawayMachine {
-			t.Skip("asks for a background service; only on a GitHub Actions runner")
-		}
+	t.Run("a team install syncs with no manual step, through an update, until the uninstall", func(t *testing.T) {
 		home := scratchHome(t)
-		exe := filepath.Join(home, ".local", "bin", "posthook.exe")
-		// If a build of posthook can install a service on Windows, take it
-		// out again whatever happens.
-		t.Cleanup(func() {
-			if _, err := os.Stat(exe); err == nil {
-				run(t, installEnv(home), exe, "service", "uninstall")
-			}
-		})
-
-		out, code := install(t, windowsPowerShell, restricted, home, release, "POSTHOOK_VERSION=0.0.2", "POSTHOOK_NO_MODIFY_PATH=1",
-			"POSTHOOK_API_KEY=test-key", "POSTHOOK_CLOUD_ENDPOINT="+server.URL+"/cloud", "POSTHOOK_CLOUD_SYNC_MODE=metadata_only",
-			"POSTHOOK_ENGINEER_EMAIL=dev@example.com", "POSTHOOK_ENGINEER_NAME=Dev Example")
-		if code != 0 {
-			t.Fatalf("the installer exited with %d:\n%s", code, out)
+		binDir := filepath.Join(home, ".local", "bin")
+		exe := filepath.Join(binDir, "posthook.exe")
+		env := installEnv(home)
+		posthook := func(args ...string) (string, int) {
+			t.Helper()
+			return run(t, env, exe, args...)
 		}
-		config, err := os.ReadFile(filepath.Join(home, ".posthook", "config.json"))
+		// Whatever happens, no sync loop or worker of this install is left
+		// running: both hold files in the scratch home. When the test gets
+		// to its end the uninstall has stopped both, and the binary is gone.
+		stopped := map[int]bool{}
+		stopWorker := func() {
+			data, err := os.ReadFile(filepath.Join(home, ".posthook", "worker.lock"))
+			if err != nil {
+				return
+			}
+			// Once per process: the lock file keeps the id of a worker that
+			// has ended, and Windows hands ids out again quickly.
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil || pid <= 1 || stopped[pid] {
+				return
+			}
+			stopped[pid] = true
+			if p, err := os.FindProcess(pid); err == nil {
+				_ = p.Kill()
+				_, _ = p.Wait()
+			}
+		}
+		t.Cleanup(func() {
+			if _, err := os.Stat(exe); err != nil {
+				return
+			}
+			run(t, env, exe, "service", "uninstall")
+			stopWorker()
+		})
+		team := []string{"POSTHOOK_API_KEY=test-key", "POSTHOOK_CLOUD_ENDPOINT=" + server.URL + "/cloud",
+			"POSTHOOK_ENGINEER_EMAIL=dev@example.com", "POSTHOOK_ENGINEER_NAME=Dev Example"}
+
+		// The install IT pushes: a key, the org's sync mode, nobody at the
+		// keyboard.
+		args := append([]string{release, "POSTHOOK_VERSION=0.0.1", "POSTHOOK_NO_MODIFY_PATH=1", "POSTHOOK_CLOUD_SYNC_MODE=metadata_only"}, team...)
+		out, code := install(t, windowsPowerShell, restricted, home, args...)
+		t.Logf("team installer output:\n%s", out)
+		if code != 0 {
+			t.Fatalf("the installer exited with %d", code)
+		}
+		configPath := filepath.Join(home, ".posthook", "config.json")
+		config, err := os.ReadFile(configPath)
 		if err != nil {
-			t.Fatalf("no config after a team install: %v\ninstaller output:\n%s", err, out)
+			t.Fatalf("no config after a team install: %v", err)
 		}
 		for _, want := range []string{server.URL + "/cloud", "test-key", "metadata_only", "dev@example.com"} {
 			if !strings.Contains(string(config), want) {
-				t.Errorf("config.json does not hold %q:\n%s\ninstaller output:\n%s", want, config, out)
+				t.Errorf("config.json does not hold %q:\n%s", want, config)
 			}
+		}
+		if strings.Contains(out, "Could not install the background sync service") {
+			t.Errorf("the installer could not install the background sync service")
+		}
+
+		// Nothing was started by hand, and the machine is syncing.
+		installed := loopPID(t, posthook)
+		if installed == 0 {
+			status, _ := posthook("service", "status")
+			t.Fatalf("after a team install no sync loop is running; `posthook service status` says:\n%s\nsync.log:\n%s",
+				status, readOrNote(filepath.Join(home, ".posthook", "sync.log")))
+		}
+		if status, _ := posthook("status"); !strings.Contains(status, "sync service: installed and running") {
+			t.Errorf("`posthook status` does not show the sync service running:\n%s", status)
+		}
+
+		// `posthook update` from a terminal that still has the team install's
+		// variables, with the sync mode the org had before it tightened.
+		updateEnv := installEnv(home, append([]string{release, "POSTHOOK_NO_MODIFY_PATH=1", "POSTHOOK_CLOUD_SYNC_MODE=full"}, team...)...)
+		out, code = run(t, updateEnv, exe, "update", "--version", "0.0.2")
+		t.Logf("update output:\n%s", out)
+		if code != 0 {
+			t.Fatalf("`posthook update` exited with %d", code)
+		}
+		if got, _ := posthook("version"); !strings.Contains(got, "posthook 0.0.2 ") {
+			t.Fatalf("after the update posthook reports %q, want version 0.0.2", got)
+		}
+		config, _ = os.ReadFile(configPath)
+		if !strings.Contains(string(config), `"metadata_only"`) {
+			t.Fatalf("`posthook update` with POSTHOOK_CLOUD_SYNC_MODE=full exported changed the sync mode; config.json:\n%s", config)
+		}
+		if !strings.Contains(out, "posthook sync --set-sync-mode full") {
+			t.Errorf("the installer left the mode alone and did not say how to change it")
+		}
+		// The loop that was running was the 0.0.1 binary. The one running
+		// now is another, and the old binary, no longer in use, is gone.
+		updated := loopPID(t, posthook)
+		if updated == 0 {
+			t.Fatalf("after the update no sync loop is running\nsync.log:\n%s", readOrNote(filepath.Join(home, ".posthook", "sync.log")))
+		}
+		if updated == installed {
+			t.Errorf("after the update the sync loop is still the one the old binary started (pid %d)", installed)
+		}
+		if left := waitUntilGone(binDir, "posthook.exe.posthook-old-", 45*time.Second); len(left) > 0 {
+			t.Errorf("binaries moved aside by the update are still there, so something still runs the old one: %v", left)
+		}
+
+		// An agent is used after the update. What it produces goes out as
+		// metadata only: the prompt stays on the machine.
+		before := cloud.count()
+		hook := exec.Command(exe, "ingest", "--agent", "claude-code")
+		hook.Env = env
+		hook.Dir = home
+		hook.Stdin = strings.NewReader(`{"hook_event_name":"UserPromptSubmit","session_id":"team-install","cwd":"` +
+			filepath.ToSlash(home) + `","prompt":"` + promptMarker + `"}`)
+		if err := hook.Run(); err != nil {
+			t.Fatalf("the hook command: %v", err)
+		}
+		if !waitFor(90*time.Second, func() bool { return cloud.count() > before && cloud.hasTable("events") }) {
+			t.Fatalf("an agent event did not reach the cloud endpoint within 90s\nsync.log:\n%s", readOrNote(filepath.Join(home, ".posthook", "sync.log")))
+		}
+		for i, req := range cloud.all() {
+			if req.mode != "metadata_only" {
+				t.Errorf("request %d went out in sync mode %q, want metadata_only", i, req.mode)
+			}
+			if bytes.Contains(req.body, []byte(promptMarker)) {
+				t.Errorf("request %d carries the prompt text, which metadata_only keeps on the machine", i)
+			}
+		}
+
+		// An update with no key in the environment, as from a terminal
+		// opened later: the service is restarted on the new binary. (The
+		// worker the hook started is ended first, so that the sync loop is
+		// the only thing of posthook's running across this update.)
+		stopWorker()
+		out, code = run(t, installEnv(home, release, "POSTHOOK_NO_MODIFY_PATH=1"), exe, "update", "--version", "0.0.1")
+		if code != 0 {
+			t.Fatalf("`posthook update` with no key exited with %d:\n%s", code, out)
+		}
+		restarted := loopPID(t, posthook)
+		if restarted == 0 || restarted == updated {
+			t.Errorf("after an update with no key the sync loop is pid %d, was %d: it was not restarted on the new binary", restarted, updated)
+		}
+		if config, _ = os.ReadFile(configPath); !strings.Contains(string(config), `"metadata_only"`) || !strings.Contains(string(config), "test-key") {
+			t.Errorf("an update with no key changed the sync settings:\n%s", config)
+		}
+
+		// The uninstall ends the loop, which runs the binary that is being
+		// removed and holds files in the folder that is being deleted.
+		out, code = posthook("uninstall", "--yes")
+		t.Logf("uninstall output:\n%s", out)
+		if code != 0 {
+			t.Errorf("`posthook uninstall --yes` exited with %d", code)
+		}
+		if left := waitUntilGone(binDir, "posthook.exe", 45*time.Second); len(left) > 0 {
+			t.Errorf("after the uninstall the binary is still there, so something still runs it: %v", left)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".posthook")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("after the uninstall %s is still there (%v)", filepath.Join(home, ".posthook"), err)
 		}
 	})
 }
@@ -448,39 +583,6 @@ func installEnv(home string, extra ...string) []string {
 		"POSTHOOK_DASH_AUTOSTART=0",
 	)
 	return append(env, extra...)
-}
-
-// run runs a command to its end and returns what it wrote, to stdout and
-// stderr together, and its exit code. The output goes through a file: a
-// pipe stays open for as long as any program started along the way holds
-// it, and the wait for that would look like the command hanging.
-func run(t *testing.T, env []string, name string, args ...string) (string, int) {
-	t.Helper()
-	log, err := os.CreateTemp("", "posthook-install-test-*.log")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(log.Name())
-	defer log.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = env
-	cmd.Stdout = log
-	cmd.Stderr = log
-	err = cmd.Run()
-	out, _ := os.ReadFile(log.Name())
-	var exit *exec.ExitError
-	switch {
-	case err == nil:
-		return string(out), 0
-	case errors.As(err, &exit):
-		return string(out), exit.ExitCode()
-	default:
-		t.Fatalf("%s %s: %v\n%s", name, strings.Join(args, " "), err, out)
-		return "", -1
-	}
 }
 
 // worker is a spool worker that this test started.
@@ -570,11 +672,6 @@ func filesStarting(dir, prefix string, except ...string) []string {
 		}
 	}
 	return names
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 // waitUntilGone waits for dir to hold no file whose name starts with prefix,

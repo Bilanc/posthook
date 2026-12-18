@@ -1,0 +1,328 @@
+package service
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/bilanc/posthook/internal/atomicfs"
+	"github.com/bilanc/posthook/internal/detach"
+	"github.com/bilanc/posthook/internal/filelock"
+	"github.com/bilanc/posthook/internal/paths"
+)
+
+// The background sync service on Windows.
+//
+// macOS and Linux hand `posthook sync --loop` to a supervisor that starts it
+// at login and restarts it (launchd, systemd --user). Windows has no
+// counterpart that a user without administrator rights can register and that
+// runs a console program without showing a window: a service needs an
+// administrator, and a Scheduled Task or a Run key starts a console program
+// in a console window of its own, for as long as it runs.
+//
+// So on Windows nothing is registered with the system. posthook starts the
+// loop itself and keeps it running, the way it does its spool worker:
+//
+//   - `posthook service install` leaves a marker file (sync-service) and
+//     starts the loop, hidden and detached from the terminal;
+//   - the spool worker, which every agent hook starts, and the post-commit
+//     hook start it again whenever the marker is there and no loop is
+//     running: after a sign-in, after an update replaced the binary, after
+//     the loop was ended;
+//   - the loop holds a lock (sync.lock) for as long as it runs and writes
+//     its process id into it, so there is one loop at most, and
+//     `posthook service uninstall` and `posthook uninstall` know which
+//     process to stop.
+//
+// Everything there is to sync comes from a hook, so a loop that starts with
+// the first hook after a sign-in misses nothing. What it does not do is run
+// while the machine is signed in and nothing is being recorded; rows that
+// were captured in the last seconds before a shutdown go out with the next
+// agent event or commit.
+//
+// Nothing here is specific to Windows except the choice to use it there, so
+// the tests run it on every system.
+
+// ErrLoopRunning is what HoldLoop returns when another sync loop already
+// holds the lock.
+var ErrLoopRunning = errors.New("a posthook sync loop is already running")
+
+// onDemandEnv selects this mechanism on a system that has a supervisor. It
+// is for the tests, which run the Windows mechanism on macOS and Linux too.
+const onDemandEnv = "POSTHOOK_SERVICE"
+
+// OnDemand reports whether the sync loop is started and kept running by
+// posthook itself (Windows) and not by launchd or systemd.
+func OnDemand() bool {
+	return runtime.GOOS == "windows" || os.Getenv(onDemandEnv) == "on-demand"
+}
+
+// markerPath is the file whose presence says the service is installed. It
+// holds the path of the posthook binary to run.
+func markerPath() string { return filepath.Join(paths.PosthookDir(), "sync-service") }
+
+// loopLockPath is the lock a running sync loop holds, with its pid in it.
+func loopLockPath() string { return filepath.Join(paths.PosthookDir(), "sync.lock") }
+
+// loopStartWait is how long Install waits for the loop it started to take
+// the lock. The loop opens the database first, which on a first run creates
+// it.
+const loopStartWait = 20 * time.Second
+
+// loopStopWait is how long a loop that was ended gets to let go of the lock.
+const loopStopWait = 10 * time.Second
+
+// holdAttempts and holdRetryWait are how often and how far apart a starting
+// loop tries for the lock before it concludes that another loop has it.
+const (
+	holdAttempts  = 5
+	holdRetryWait = 50 * time.Millisecond
+)
+
+// HoldLoop is called by `posthook sync --loop` before it starts flushing.
+// Where posthook supervises the loop itself it takes the lock, so that a
+// second loop ends at once (ErrLoopRunning) and the first can be found and
+// stopped. The lock is held until release is called or the process ends.
+// Elsewhere it does nothing: launchd and systemd keep to one instance.
+func HoldLoop() (release func(), err error) {
+	if !OnDemand() {
+		return func() {}, nil
+	}
+	if err := os.MkdirAll(paths.PosthookDir(), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(loopLockPath(), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	// Whoever asks whether a loop is running (Ensure, `posthook service
+	// status`) takes the lock for an instant to see that it is free. A loop
+	// starting in that instant would take the question for another loop and
+	// end, leaving none. So it looks more than once: a loop holds the lock
+	// for as long as it runs, a question for microseconds.
+	for attempt := 1; ; attempt++ {
+		if err = filelock.TryLock(f); err == nil {
+			break
+		}
+		if attempt == holdAttempts {
+			f.Close()
+			return nil, ErrLoopRunning
+		}
+		time.Sleep(holdRetryWait)
+	}
+	_ = f.Truncate(0)
+	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
+	return func() {
+		_ = filelock.Unlock(f)
+		_ = f.Close()
+	}, nil
+}
+
+// loopHolder reports whether a sync loop holds the lock, and its pid (0 when
+// it did not record one). It never creates the lock file.
+func loopHolder() (pid int, running bool) {
+	f, err := os.OpenFile(loopLockPath(), os.O_RDWR, 0)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	if err := filelock.TryLock(f); err == nil {
+		_ = filelock.Unlock(f)
+		return 0, false
+	}
+	// The pid is only as good as the lock: it is read while the lock is
+	// held, so the process that wrote it is the one still running.
+	buf := make([]byte, 32)
+	n, _ := f.ReadAt(buf, 0)
+	pid, _ = strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if pid < 0 {
+		pid = 0
+	}
+	return pid, true
+}
+
+// LoopPIDs is the running sync loop, where posthook supervises it itself:
+// one pid, or none. Elsewhere it is always empty, and the loop is found by
+// its command line.
+func LoopPIDs() []int {
+	if !OnDemand() {
+		return nil
+	}
+	if pid, running := loopHolder(); running && pid > 0 {
+		return []int{pid}
+	}
+	return nil
+}
+
+// Ensure starts the sync loop when the service is installed and no loop is
+// running. The spool worker and the post-commit hook call it, so it costs
+// one file check when there is nothing to do, and never reports a failure:
+// a loop that could not be started is tried again by the next call. It does
+// nothing where launchd or systemd supervise the loop.
+func Ensure() {
+	if !OnDemand() {
+		return
+	}
+	exe, installed := installedBinary()
+	if !installed {
+		return
+	}
+	if _, running := loopHolder(); running {
+		return
+	}
+	_, _ = startLoop(exe)
+}
+
+// installedBinary is the posthook binary the service runs, and whether the
+// service is installed at all. The marker names the binary `posthook service
+// install` ran from, which is where the installer keeps posthook. That is
+// not always the binary of the process asking: a worker that was running
+// when an update replaced posthook still runs the old one, and a loop
+// started from that would keep the old one running too.
+func installedBinary() (string, bool) {
+	data, err := os.ReadFile(markerPath())
+	if err != nil {
+		return "", false
+	}
+	exe := strings.TrimSpace(string(data))
+	if exe != "" {
+		if st, err := os.Stat(exe); err == nil && !st.IsDir() {
+			return exe, true
+		}
+	}
+	// The marker is there and the binary it names is not: posthook was moved.
+	exe, err = binaryPath()
+	if err != nil {
+		return "", false
+	}
+	return exe, true
+}
+
+// startLoop starts `posthook sync --loop` hidden and detached from whatever
+// starts it, with its output in sync.log, and returns its pid.
+func startLoop(exe string) (int, error) {
+	if err := os.MkdirAll(paths.PosthookDir(), 0o755); err != nil {
+		return 0, err
+	}
+	logFile, err := os.OpenFile(syncLogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		logFile = nil
+	}
+	cmd := exec.Command(exe, "sync", "--loop")
+	detach.Set(cmd)
+	// Not the folder of whoever starts it (a repository, when that is a
+	// hook): Windows does not let a folder be renamed or deleted while a
+	// program is working in it, and this one runs until sign-out.
+	cmd.Dir = paths.PosthookDir()
+	cmd.Stdin = nil
+	if logFile != nil {
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
+	err = cmd.Start()
+	if logFile != nil {
+		_ = logFile.Close()
+	}
+	if err != nil {
+		return 0, err
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Process.Release()
+	return pid, nil
+}
+
+// stopLoop ends the running sync loop, if there is one, and waits for it to
+// let go of the lock.
+func stopLoop() error {
+	pid, running := loopHolder()
+	if !running {
+		return nil
+	}
+	if pid == 0 {
+		return errors.New("a sync loop holds " + loopLockPath() + " but did not record its process id; end it by hand")
+	}
+	if p, err := os.FindProcess(pid); err == nil {
+		// There is no asking a hidden, detached process on Windows to end
+		// by itself, so it is ended. A flush that was cut short is sent
+		// again by the next loop: rows are marked as synced only once the
+		// server has answered.
+		_ = p.Kill()
+		_ = p.Release()
+	}
+	deadline := time.Now().Add(loopStopWait)
+	for {
+		if _, running := loopHolder(); !running {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the sync loop (pid %d) is still running", pid)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// installOnDemand marks the service as installed and starts the loop, or
+// starts it again so that the binary it runs is the current one.
+func installOnDemand() error {
+	exe, err := binaryPath()
+	if err != nil {
+		return err
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	// The marker first: from here on a hook may start the loop too, and
+	// whichever gets there first holds the lock.
+	if err := atomicfs.WriteString(markerPath(), exe+"\n"); err != nil {
+		return err
+	}
+	if err := stopLoop(); err != nil {
+		return err
+	}
+	started, err := startLoop(exe)
+	if err != nil {
+		return fmt.Errorf("could not start the sync loop: %w", err)
+	}
+	deadline := time.Now().Add(loopStartWait)
+	for {
+		if _, running := loopHolder(); running {
+			// Ours, or one a hook started in the same moment. Either is the
+			// loop that was asked for.
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the sync loop (pid %d) did not start within %s; see %s", started, loopStartWait, syncLogPath())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// uninstallOnDemand takes the marker away, so that nothing starts the loop
+// again, and ends the loop that is running.
+func uninstallOnDemand() error {
+	if err := os.Remove(markerPath()); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return stopLoop()
+}
+
+func onDemandInstalled() bool { return fileExists(markerPath()) }
+
+func onDemandStatus() string {
+	pid, running := loopHolder()
+	switch {
+	case onDemandInstalled() && running:
+		return fmt.Sprintf("installed and running (pid %d)", pid)
+	case onDemandInstalled():
+		return "installed, not running now — it starts with the next agent event or commit (start it now with `posthook service restart`)"
+	case running:
+		return fmt.Sprintf("not installed (a `posthook sync --loop` someone started is running, pid %d)", pid)
+	}
+	return "not installed"
+}

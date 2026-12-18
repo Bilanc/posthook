@@ -13,17 +13,23 @@ import (
 func newServiceCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "service",
-		Short: "Manage the background sync daemon (launchd/systemd)",
-		Long: `Install, remove, or inspect the OS service that runs ` + "`posthook sync --loop`" + ` in
+		Short: "Manage the background sync daemon",
+		Long: `Install, remove, or inspect the service that runs ` + "`posthook sync --loop`" + ` in
 the background so a connected machine keeps flushing to the cloud across reboots.
 
-  posthook service install     install + start the daemon (launchd on macOS, systemd --user on Linux)
+  posthook service install     install + start the daemon
   posthook service restart     restart it so an upgraded binary takes over (no-op if not installed)
   posthook service uninstall   stop + remove it
   posthook service status      show whether it's installed and running
 
+On macOS it is a launchd agent and on Linux a systemd --user unit. On Windows
+nothing is registered with the system and no administrator rights are needed:
+posthook starts the loop itself, hidden, and its hooks start it again after a
+sign-in, an update, or whenever it is not running.
+
 Cloud sync must be configured (endpoint + token + enabled) for the daemon to do
-anything — the install.sh team installer wires that up before calling this.`,
+anything — the team installer (install.sh, install.ps1) wires that up before
+calling this.`,
 	}
 
 	install := &cobra.Command{

@@ -229,6 +229,10 @@ func ProcessAgentEnvelope(env spool.Envelope) error {
 			return err
 		}
 		repoID = sql.NullString{String: id, Valid: true}
+		// Where there is no git shadow (Windows), see to it that the
+		// repository has the post-commit hook: this is the first posthook
+		// hears of a repository cloned before it was installed.
+		trackRepository(repoRoot)
 		if canonicalFilePath != "" {
 			if rel := gitx.RelPathInRepo(repoRoot, canonicalFilePath); rel != "" {
 				relFilePath = sql.NullString{String: rel, Valid: true}
