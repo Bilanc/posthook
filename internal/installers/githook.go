@@ -120,6 +120,9 @@ func InstallRepoHook(repoPath, binaryPath string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	// So that `posthook uninstall` finds it again whatever becomes of the
+	// working tree it was installed through.
+	recordTrackedHook(hookPath)
 	notesChanged, _ := ConfigureNotesTransport(repoPath)
 
 	parts := []string{}

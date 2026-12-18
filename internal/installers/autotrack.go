@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/bilanc/posthook/internal/gitx"
+	"github.com/bilanc/posthook/internal/paths"
 )
 
 // A repository gets posthook's post-commit hook in one of three ways: git
@@ -99,9 +100,12 @@ func repoHookPath(repoPath string) (string, bool) {
 }
 
 // hooksPathSet reports whether core.hooksPath is set for the repository, in
-// its own config or in the user's or the system's.
+// its own config or in the user's or the system's. Set to nothing counts:
+// git then looks for hooks somewhere other than the repository's own hooks
+// directory all the same.
 func hooksPathSet(repoPath string) bool {
-	return gitx.Run(repoPath, "config", "--get", "core.hooksPath") != ""
+	_, err := gitx.Output(repoPath, "config", "--get", "core.hooksPath")
+	return err == nil
 }
 
 // RepoTrackState looks at a repository's post-commit hook and changes
@@ -121,11 +125,11 @@ func RepoTrackState(repoPath string) TrackState {
 	case err != nil:
 		// Not readable: not ours to replace.
 		return TrackForeignHook
-	case strings.TrimSpace(string(existing)) == "":
-		return TrackMissing
 	case isPosthookHook(string(existing)):
 		return TrackPresent
 	}
+	// Someone's file, an empty one included: a hook that does nothing is
+	// still the hook the repository's owner chose.
 	return TrackForeignHook
 }
 
@@ -145,8 +149,92 @@ func TrackRepo(repoPath, binaryPath string) (TrackState, error) {
 		return state, nil
 	}
 	hookPath, _ := repoHookPath(repoPath)
-	if _, err := writeHookFile(hookPath, binaryPath); err != nil {
+	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
 		return state, err
 	}
+	// Created only if it is not there: a hook that appeared since the look
+	// above is someone's, and stays.
+	f, err := os.OpenFile(hookPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if errors.Is(err, os.ErrExist) {
+		return RepoTrackState(repoPath), nil
+	}
+	if err != nil {
+		return state, err
+	}
+	_, err = f.WriteString(hookScript(binaryPath))
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(hookPath)
+		return state, err
+	}
+	recordTrackedHook(hookPath)
 	return TrackInstalled, nil
+}
+
+// trackedHooksPath lists the post-commit hooks posthook put into
+// repositories, one path a line. `posthook uninstall` cleans the
+// repositories the store knows by their root, and that misses one case: a
+// hook written through a linked worktree sits in the repository the worktree
+// belongs to, and once the worktree is gone nothing the store knows leads
+// there. The list never leaves the machine.
+func trackedHooksPath() string { return filepath.Join(paths.PosthookDir(), "tracked-hooks") }
+
+// recordTrackedHook adds a hook to the list. Best-effort: a hook that is not
+// listed is still removed with its repository, when that is known.
+func recordTrackedHook(hookPath string) {
+	for _, known := range trackedHooks() {
+		if known == hookPath {
+			return
+		}
+	}
+	if err := os.MkdirAll(paths.PosthookDir(), 0o755); err != nil {
+		return
+	}
+	f, err := os.OpenFile(trackedHooksPath(), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(hookPath + "\n")
+}
+
+func trackedHooks() []string {
+	data, err := os.ReadFile(trackedHooksPath())
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// TrackedHooks is the hooks on the list that are still there and still
+// posthook's: what RemoveTrackedHooks would delete.
+func TrackedHooks() []string {
+	var out []string
+	for _, hookPath := range trackedHooks() {
+		if existing, err := os.ReadFile(hookPath); err == nil && isPosthookHook(string(existing)) {
+			out = append(out, hookPath)
+		}
+	}
+	return out
+}
+
+// RemoveTrackedHooks deletes every hook on the list that is still posthook's
+// and returns how many it removed. A hook someone has replaced since is not
+// posthook's any more and stays.
+func RemoveTrackedHooks() int {
+	removed := 0
+	for _, hookPath := range TrackedHooks() {
+		if err := os.Remove(hookPath); err == nil {
+			removed++
+		}
+	}
+	return removed
 }

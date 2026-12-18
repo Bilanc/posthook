@@ -455,6 +455,15 @@ func TestWindowsInstaller(t *testing.T) {
 		if !strings.Contains(out, "posthook sync --set-sync-mode full") {
 			t.Errorf("the installer left the mode alone and did not say how to change it")
 		}
+		// The same with a variable that holds only spaces: it is not a mode,
+		// and must not be written as posthook's default, full.
+		blankEnv := installEnv(home, append([]string{release, "POSTHOOK_NO_MODIFY_PATH=1", "POSTHOOK_CLOUD_SYNC_MODE=  "}, team...)...)
+		if out, code := run(t, blankEnv, exe, "update", "--version", "0.0.2"); code != 0 {
+			t.Fatalf("`posthook update` with a blank POSTHOOK_CLOUD_SYNC_MODE exited with %d:\n%s", code, out)
+		}
+		if config, _ = os.ReadFile(configPath); !strings.Contains(string(config), `"metadata_only"`) {
+			t.Fatalf("`posthook update` with a blank POSTHOOK_CLOUD_SYNC_MODE changed the sync mode; config.json:\n%s", config)
+		}
 		// The loop that was running was the 0.0.1 binary. The one running
 		// now is another, and the old binary, no longer in use, is gone.
 		updated := loopPID(t, posthook)
@@ -522,7 +531,104 @@ func TestWindowsInstaller(t *testing.T) {
 			t.Errorf("after the uninstall %s is still there (%v)", filepath.Join(home, ".posthook"), err)
 		}
 	})
+
+	// A device management tool (Intune, or anything that runs PowerShell in
+	// the user's session) does not paste a command: it runs a script file,
+	// and reads the exit code to mark the device as done or failed.
+	t.Run("the script a device management tool runs, as a file", func(t *testing.T) {
+		rollout := func(t *testing.T, home, script string) (string, int) {
+			t.Helper()
+			file := filepath.Join(t.TempDir(), "install-posthook.ps1")
+			writeFile(t, file, []byte(script))
+			env := installEnv(home, release, "POSTHOOK_VERSION=0.0.2", "POSTHOOK_NO_MODIFY_PATH=1",
+				"POSTHOOK_CLOUD_ENDPOINT="+server.URL+"/cloud")
+			return run(t, env, windowsPowerShell, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file)
+		}
+		fill := func(script, url, email, metadataOnly string) string {
+			for old, new := range map[string]string{
+				"https://raw.githubusercontent.com/Bilanc/posthook/main/install.ps1": url,
+				"$EngineerEmail = ''":     "$EngineerEmail = '" + email + "'",
+				"$MetadataOnly  = $false": "$MetadataOnly  = " + metadataOnly,
+				"<team-key>":              "test-key",
+			} {
+				if !strings.Contains(script, old) {
+					t.Fatalf("the rollout script has no %q to fill in", old)
+				}
+				script = strings.Replace(script, old, new, 1)
+			}
+			return script
+		}
+
+		t.Run("it installs, with the sync mode and the email it was given", func(t *testing.T) {
+			home := scratchHome(t)
+			exe := filepath.Join(home, ".local", "bin", "posthook.exe")
+			env := installEnv(home)
+			t.Cleanup(func() {
+				// The sync loop holds files in the scratch home.
+				if _, err := os.Stat(exe); err == nil {
+					run(t, env, exe, "service", "uninstall")
+				}
+			})
+			out, code := rollout(t, home, fill(rolloutScript, scriptURL, "mdm@example.com", "$true"))
+			t.Logf("rollout script output:\n%s", out)
+			if code != 0 {
+				t.Fatalf("the rollout script exited with %d", code)
+			}
+			config, err := os.ReadFile(filepath.Join(home, ".posthook", "config.json"))
+			if err != nil {
+				t.Fatalf("no config after the rollout script: %v", err)
+			}
+			for _, want := range []string{"test-key", `"metadata_only"`, "mdm@example.com"} {
+				if !strings.Contains(string(config), want) {
+					t.Errorf("config.json has no %s after the rollout script:\n%s", want, config)
+				}
+			}
+			if pid := loopPID(t, func(args ...string) (string, int) { return run(t, env, exe, args...) }); pid == 0 {
+				t.Errorf("after the rollout script no sync loop is running")
+			}
+		})
+
+		t.Run("a download that fails is an exit code the tool can see", func(t *testing.T) {
+			home := scratchHome(t)
+			// No email given: the script asks Windows for the account's
+			// sign-in name, which this machine may not have. That must not
+			// be what decides the exit code.
+			out, code := rollout(t, home, fill(rolloutScript, server.URL+"/no-such-installer.ps1", "", "$false"))
+			t.Logf("rollout script output:\n%s", out)
+			if code == 0 {
+				t.Errorf("the rollout script exited with 0 though the installer could not be downloaded")
+			}
+			assertNothingInstalled(t, home)
+		})
+	})
 }
+
+// rolloutScript is the script the MDM page of the docs gives for native
+// Windows (Bilanc/docs, posthook/mdm-deployment.mdx, the Windows tab). Keep
+// the two the same: this is the only place it is run.
+const rolloutScript = `$TeamKey       = '<team-key>'
+$EngineerEmail = ''       # leave empty to use the signed-in account's UPN
+$MetadataOnly  = $false   # $true if your organisation chose Metadata only
+
+if (-not $EngineerEmail) {
+    $upn = whoami /upn 2>$null
+    if ($LASTEXITCODE -eq 0) { $EngineerEmail = "$upn".Trim() }
+}
+
+$env:POSTHOOK_API_KEY = $TeamKey
+if ($EngineerEmail) { $env:POSTHOOK_ENGINEER_EMAIL = $EngineerEmail }
+if ($MetadataOnly)  { $env:POSTHOOK_CLOUD_SYNC_MODE = 'metadata_only' }
+
+# Download first, then run, so a failed download fails the script.
+try {
+    $installer = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/Bilanc/posthook/main/install.ps1'
+} catch {
+    Write-Output "Could not download the posthook installer: $_"
+    exit 1
+}
+Invoke-Expression $installer
+exit $LASTEXITCODE
+`
 
 // scratchHome is a home folder for one install. It is removed with some
 // patience: a program that has just ended can hold a file a moment longer.

@@ -12,19 +12,19 @@ import (
 	"github.com/bilanc/posthook/internal/testenv"
 )
 
-// The service starts `<this binary> sync --loop`. In these tests this binary
-// is the test binary, so TestMain stands in for the loop: it takes the lock
-// the real one takes and stays up until it is ended.
+// The service starts `<this binary> sync --loop --service`. In these tests
+// this binary is the test binary, so TestMain stands in for the loop: it
+// takes the lock the real one takes and stays up until it is ended.
 func TestMain(m *testing.M) {
-	if len(os.Args) == 3 && os.Args[1] == "sync" && os.Args[2] == "--loop" {
-		os.Exit(actAsSyncLoop())
+	if len(os.Args) >= 3 && os.Args[1] == "sync" && os.Args[2] == "--loop" {
+		os.Exit(actAsSyncLoop(len(os.Args) == 4 && os.Args[3] == "--service"))
 	}
 	os.Exit(testenv.Run(m.Run))
 }
 
-func actAsSyncLoop() int {
-	release, err := HoldLoop()
-	if errors.Is(err, ErrLoopRunning) {
+func actAsSyncLoop(asService bool) int {
+	release, err := HoldLoop(asService)
+	if errors.Is(err, ErrLoopRunning) || errors.Is(err, ErrNotInstalled) {
 		return 0
 	}
 	if err != nil {
@@ -176,11 +176,11 @@ func TestUninstallStopsTheLoopAndNothingStartsItAgain(t *testing.T) {
 func TestOnlyOneLoopHoldsTheLock(t *testing.T) {
 	onDemandHome(t)
 
-	release, err := HoldLoop()
+	release, err := HoldLoop(false)
 	if err != nil {
 		t.Fatalf("HoldLoop: %v", err)
 	}
-	if _, err := HoldLoop(); !errors.Is(err, ErrLoopRunning) {
+	if _, err := HoldLoop(false); !errors.Is(err, ErrLoopRunning) {
 		t.Errorf("a second HoldLoop: %v, want ErrLoopRunning", err)
 	}
 	if pid, running := loopHolder(); !running || pid != os.Getpid() {
@@ -194,7 +194,7 @@ func TestOnlyOneLoopHoldsTheLock(t *testing.T) {
 	if _, running := loopHolder(); running {
 		t.Error("the lock is still held after release")
 	}
-	again, err := HoldLoop()
+	again, err := HoldLoop(false)
 	if err != nil {
 		t.Fatalf("HoldLoop after release: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestWithASupervisorTheLoopTakesNoLock(t *testing.T) {
 		t.Skip("this system uses the mechanism under test")
 	}
 	testenv.SetHome(t, t.TempDir())
-	release, err := HoldLoop()
+	release, err := HoldLoop(false)
 	if err != nil {
 		t.Fatalf("HoldLoop: %v", err)
 	}
@@ -234,5 +234,79 @@ func TestWithASupervisorTheLoopTakesNoLock(t *testing.T) {
 	}
 	if got := LoopPIDs(); got != nil {
 		t.Errorf("LoopPIDs() = %v, want none", got)
+	}
+}
+
+// `posthook service uninstall` can come between the start of a loop and the
+// moment the loop takes the lock. It finds no loop to stop then, so the loop
+// has to see for itself that the service is gone.
+func TestALoopStartedForTheServiceDoesNotRunOnceItIsUninstalled(t *testing.T) {
+	onDemandHome(t)
+
+	if _, err := HoldLoop(true); !errors.Is(err, ErrNotInstalled) {
+		t.Fatalf("HoldLoop for a service that is not installed: %v, want ErrNotInstalled", err)
+	}
+	if _, running := loopHolder(); running {
+		t.Error("the loop that was turned away still holds the lock")
+	}
+
+	// The same, as it happens: a loop is started, and by the time it runs
+	// the marker is gone.
+	exe, err := binaryPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := startLoop(exe); err != nil {
+		t.Fatalf("startLoop: %v", err)
+	}
+	// Time for it to start, take the lock, look and go. One that stays
+	// would hold the lock for as long as it runs.
+	time.Sleep(2 * time.Second)
+	if pid, running := loopHolder(); running {
+		t.Errorf("a loop started for a service that is not installed keeps running (pid %d)", pid)
+	}
+
+	// A loop someone starts by hand needs no service.
+	release, err := HoldLoop(false)
+	if err != nil {
+		t.Fatalf("HoldLoop by hand, with no service installed: %v", err)
+	}
+	release()
+}
+
+func TestReloadReplacesTheRunningLoopAndStartsNone(t *testing.T) {
+	onDemandHome(t)
+
+	// Nothing installed, nothing running: nothing to do.
+	if err := Reload(); err != nil {
+		t.Fatalf("Reload with no service: %v", err)
+	}
+	if _, running := loopHolder(); running {
+		t.Fatal("Reload started a loop where no service is installed")
+	}
+
+	if err := Install(); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	first := waitForLoop(t)
+	if err := Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	second := waitForLoop(t)
+	if second == first {
+		t.Errorf("after Reload the same loop (pid %d) is still the one running", first)
+	}
+
+	// Installed and not running, as after a sign-in: the next hook starts
+	// it, with the settings as they are then. Reload does not.
+	if err := stopLoop(); err != nil {
+		t.Fatalf("stopLoop: %v", err)
+	}
+	if err := Reload(); err != nil {
+		t.Fatalf("Reload with no loop running: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if pid, running := loopHolder(); running {
+		t.Errorf("Reload started a loop (pid %d) though none was running", pid)
 	}
 }

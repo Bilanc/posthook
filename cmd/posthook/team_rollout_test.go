@@ -263,9 +263,129 @@ func TestTeamRolloutNeedsNoManualStep(t *testing.T) {
 	if out, _ := posthook("service", "status"); !strings.Contains(out, "not installed") {
 		t.Errorf("`posthook service status` after the uninstall says:\n%s", out)
 	}
+	// A loop that a hook started just before the uninstall, and that gets
+	// to run only after it: it finds the service gone and ends by itself.
+	if out, code := posthook("sync", "--loop", "--service"); code != 0 || !strings.Contains(out, "not starting") {
+		t.Errorf("a loop started for the service after its uninstall exited with %d and said:\n%s", code, out)
+	}
+	if got := loopPID(t, posthook); got != 0 {
+		t.Errorf("a loop started for the service after its uninstall is running (pid %d)", got)
+	}
 
 	if calls, _ := os.ReadFile(supervisorCalls); len(calls) > 0 {
 		t.Errorf("launchctl or systemctl was called, though posthook runs the loop itself here:\n%s", calls)
+	}
+}
+
+// The installer starts the service with POSTHOOK_CLOUD_SYNC_MODE in its
+// environment when the organisation is on metadata_only, and the loop keeps
+// the environment it was started with. A mode the engineer sets on purpose
+// afterwards has to reach the loop that is running all the same.
+func TestSettingTheSyncModeReachesTheRunningService(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the binary")
+	}
+	bin := filepath.Join(t.TempDir(), "posthook")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v: %s", err, out)
+	}
+	home := rolloutHome(t)
+	env, _ := rolloutEnv(t, home)
+	posthook := func(args ...string) (string, int) {
+		t.Helper()
+		return run(t, env, bin, args...)
+	}
+	t.Cleanup(func() { posthook("service", "uninstall") })
+
+	cloud := newFakeCloud()
+	server := httptest.NewServer(cloud)
+	defer server.Close()
+
+	if out, code := posthook("sync", "--set-endpoint", server.URL+"/cloud", "--set-token", "test-key",
+		"--set-enabled", "true", "--set-sync-mode", "metadata_only"); code != 0 {
+		t.Fatalf("writing the sync settings exited with %d:\n%s", code, out)
+	}
+	asInstaller := append(append([]string{}, env...), "POSTHOOK_CLOUD_SYNC_MODE=metadata_only")
+	if out, code := run(t, asInstaller, bin, "service", "install"); code != 0 {
+		t.Fatalf("`posthook service install` exited with %d:\n%s", code, out)
+	}
+	first := loopPID(t, posthook)
+	if first == 0 {
+		t.Fatal("after `posthook service install` no sync loop is running")
+	}
+
+	// Setting what is already set leaves the loop alone.
+	if out, code := posthook("sync", "--set-sync-mode", "metadata_only"); code != 0 {
+		t.Fatalf("`posthook sync --set-sync-mode metadata_only` exited with %d:\n%s", code, out)
+	}
+	if got := loopPID(t, posthook); got != first {
+		t.Errorf("setting the mode the machine already has replaced the loop (pid %d, now %d)", first, got)
+	}
+
+	// Blank is not a mode, and must not be read as the default, full.
+	if out, code := posthook("sync", "--set-sync-mode", "  "); code == 0 {
+		t.Errorf("`posthook sync --set-sync-mode` with only spaces was accepted:\n%s", out)
+	}
+	if data, _ := os.ReadFile(filepath.Join(home, ".posthook", "config.json")); !strings.Contains(string(data), `"metadata_only"`) {
+		t.Fatalf("a blank --set-sync-mode changed the sync mode:\n%s", data)
+	}
+
+	// Widening, on purpose, from a terminal that has no such variable.
+	if out, code := posthook("sync", "--set-sync-mode", "full"); code != 0 {
+		t.Fatalf("`posthook sync --set-sync-mode full` exited with %d:\n%s", code, out)
+	}
+	var second int
+	if !waitFor(20*time.Second, func() bool {
+		second = loopPID(t, posthook)
+		return second != 0 && second != first
+	}) {
+		t.Fatalf("after `posthook sync --set-sync-mode full` the loop is pid %d, was %d: it was not replaced, so it keeps the mode it was started with", second, first)
+	}
+
+	// The next thing it sends goes out in the mode that was set.
+	repo := filepath.Join(home, "src", "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitInit := exec.Command("git", "init", "-q")
+	gitInit.Dir = repo
+	gitInit.Env = env
+	if out, err := gitInit.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"hook_event_name": "UserPromptSubmit", "session_id": "mode", "prompt": promptMarker, "cwd": filepath.ToSlash(repo),
+	})
+	event := exec.Command(bin, "ingest", "--agent", "claude-code")
+	event.Dir = repo
+	event.Env = env
+	event.Stdin = bytes.NewReader(raw)
+	if out, err := event.CombinedOutput(); err != nil {
+		t.Fatalf("the hook command: %v\n%s", err, out)
+	}
+	t.Cleanup(func() {
+		// The worker the hook started holds files in the scratch home.
+		data, err := os.ReadFile(filepath.Join(home, ".posthook", "worker.lock"))
+		if err != nil {
+			return
+		}
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 1 {
+			if p, err := os.FindProcess(pid); err == nil {
+				_ = p.Kill()
+				_ = p.Release()
+			}
+		}
+	})
+	if !waitFor(90*time.Second, func() bool { return cloud.count() > 0 }) {
+		t.Fatalf("nothing reached the cloud endpoint\nsync.log:\n%s", readOrNote(filepath.Join(home, ".posthook", "sync.log")))
+	}
+	for i, req := range cloud.all() {
+		if req.mode != "full" {
+			t.Errorf("request %d went out in sync mode %q after the mode was set to full", i, req.mode)
+		}
 	}
 }
 

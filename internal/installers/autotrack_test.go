@@ -282,3 +282,93 @@ func TestAutoTrackIsTheDefaultOnlyOnWindows(t *testing.T) {
 		t.Errorf("with a value that means nothing: %v, want %v", got, want)
 	}
 }
+
+// An empty post-commit file is a hook too: the repository's owner put it
+// there, to do nothing.
+func TestTrackRepoLeavesAnEmptyHookAlone(t *testing.T) {
+	isolate(t)
+	repo := initRepo(t)
+	if err := os.MkdirAll(filepath.Dir(hookOf(repo)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hookOf(repo), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	state, err := TrackRepo(repo, testBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state != TrackForeignHook || state.Tracked() {
+		t.Fatalf("state %d, want TrackForeignHook", state)
+	}
+	if got := readFile(t, hookOf(repo)); got != "" {
+		t.Fatalf("an empty hook was replaced:\n%s", got)
+	}
+}
+
+// core.hooksPath set to nothing still sends git away from the repository's
+// own hooks directory.
+func TestTrackRepoWritesNothingWhereHooksPathIsSetToNothing(t *testing.T) {
+	isolate(t)
+	repo := initRepo(t)
+	git(t, repo, "config", "--local", "core.hooksPath", "")
+
+	state, err := TrackRepo(repo, testBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state != TrackHooksPath || state.Tracked() {
+		t.Fatalf("state %d, want TrackHooksPath", state)
+	}
+	if _, err := os.Stat(hookOf(repo)); !os.IsNotExist(err) {
+		t.Errorf("a hook was written to .git/hooks, where git will not run it: %v", err)
+	}
+}
+
+// A hook written through a linked worktree sits in the repository the
+// worktree belongs to. Once the worktree is gone, the list of hooks posthook
+// wrote is the only way back to it.
+func TestAHookWrittenThroughAWorktreeIsFoundAgainOnceTheWorktreeIsGone(t *testing.T) {
+	isolate(t)
+	repo := initRepo(t)
+	commitIn(t, repo, "a.txt")
+	worktree := filepath.Join(t.TempDir(), "wt")
+	git(t, repo, "worktree", "add", "-q", "-b", "side", worktree)
+	if state, err := TrackRepo(worktree, testBin); err != nil || state != TrackInstalled {
+		t.Fatalf("TrackRepo: state %d, %v", state, err)
+	}
+	git(t, repo, "worktree", "remove", "--force", worktree)
+
+	listed := TrackedHooks()
+	if len(listed) != 1 {
+		t.Fatalf("TrackedHooks() = %v, want the one hook", listed)
+	}
+	want, err := os.Stat(hookOf(repo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Stat(listed[0]); err != nil || !os.SameFile(got, want) {
+		t.Fatalf("the listed hook %s (%v) is not the repository's %s", listed[0], err, hookOf(repo))
+	}
+
+	// A second hook on the list that someone has replaced since: not
+	// posthook's any more, so it stays.
+	other := initRepo(t)
+	if state, err := TrackRepo(other, testBin); err != nil || state != TrackInstalled {
+		t.Fatalf("TrackRepo: state %d, %v", state, err)
+	}
+	const theirs = "#!/bin/sh\necho theirs\n"
+	if err := os.WriteFile(hookOf(other), []byte(theirs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := RemoveTrackedHooks(); n != 1 {
+		t.Errorf("RemoveTrackedHooks() = %d, want 1", n)
+	}
+	if _, err := os.Stat(hookOf(repo)); !os.IsNotExist(err) {
+		t.Errorf("the hook is still in the repository after RemoveTrackedHooks: %v", err)
+	}
+	if got := readFile(t, hookOf(other)); got != theirs {
+		t.Errorf("a hook that is not posthook's was removed or changed:\n%s", got)
+	}
+}

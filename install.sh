@@ -133,6 +133,9 @@ tar -xzf "$tmp/$asset" -C "$tmp"
 SYNC_MODE="${POSTHOOK_CLOUD_SYNC_MODE:-}"
 case "$(printf '%s' "$SYNC_MODE" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')" in
   full) SYNC_MODE=""; SYNC_MODE_KEPT=1 ;;
+  # Only spaces is not set at all. posthook would read it as its default,
+  # full, and write that.
+  "") SYNC_MODE=""; SYNC_MODE_KEPT="" ;;
   *) SYNC_MODE_KEPT="" ;;
 esac
 

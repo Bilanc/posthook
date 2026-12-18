@@ -90,7 +90,13 @@ const (
 // second loop ends at once (ErrLoopRunning) and the first can be found and
 // stopped. The lock is held until release is called or the process ends.
 // Elsewhere it does nothing: launchd and systemd keep to one instance.
-func HoldLoop() (release func(), err error) {
+//
+// asService says the loop was started by posthook for the service (startLoop)
+// and not by someone typing the command. Such a loop does not run when the
+// service is no longer installed (ErrNotInstalled): `posthook service
+// uninstall` may have come between its start and this call, found no loop
+// to stop, and reported the service as gone.
+func HoldLoop(asService bool) (release func(), err error) {
 	if !OnDemand() {
 		return func() {}, nil
 	}
@@ -116,12 +122,20 @@ func HoldLoop() (release func(), err error) {
 		}
 		time.Sleep(holdRetryWait)
 	}
-	_ = f.Truncate(0)
-	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
-	return func() {
+	release = func() {
 		_ = filelock.Unlock(f)
 		_ = f.Close()
-	}, nil
+	}
+	// The marker is looked at with the lock held, and an uninstall takes the
+	// marker away before it looks for a lock holder. So either the uninstall
+	// sees this loop and ends it, or this loop sees that the marker is gone.
+	if asService && !onDemandInstalled() {
+		release()
+		return nil, ErrNotInstalled
+	}
+	_ = f.Truncate(0)
+	_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
+	return release, nil
 }
 
 // loopHolder reports whether a sync loop holds the lock, and its pid (0 when
@@ -214,7 +228,7 @@ func startLoop(exe string) (int, error) {
 	if err != nil {
 		logFile = nil
 	}
-	cmd := exec.Command(exe, "sync", "--loop")
+	cmd := exec.Command(exe, "sync", "--loop", "--service")
 	detach.Set(cmd)
 	// Not the folder of whoever starts it (a repository, when that is a
 	// hook): Windows does not let a folder be renamed or deleted while a
@@ -301,6 +315,32 @@ func installOnDemand() error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// Reload replaces the running sync loop, so that the service follows
+// settings that were just changed with those of whoever changed them. The
+// loop reads config.json again before every flush, but its environment is
+// the one it was started with, and an override in it (the installer sets
+// POSTHOOK_CLOUD_SYNC_MODE for an organisation on metadata_only) would keep
+// deciding. It does nothing where launchd or systemd run the loop, where no
+// service is installed, and where no loop is running: the next one starts
+// with the settings as they are then.
+func Reload() error {
+	if !OnDemand() {
+		return nil
+	}
+	exe, installed := installedBinary()
+	if !installed {
+		return nil
+	}
+	if _, running := loopHolder(); !running {
+		return nil
+	}
+	if err := stopLoop(); err != nil {
+		return err
+	}
+	_, err := startLoop(exe)
+	return err
 }
 
 // uninstallOnDemand takes the marker away, so that nothing starts the loop

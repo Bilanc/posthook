@@ -409,6 +409,12 @@ func (p uninstallPlan) execute() error {
 			step("removed posthook's Copilot hook file from %d repo(s)", n)
 		}
 	}
+	// What the sweep by repository root cannot reach: a hook installed
+	// through a linked worktree that is gone, in a repository the store
+	// never saw by its own root.
+	if n := installers.RemoveTrackedHooks(); n > 0 {
+		step("removed %d more post-commit hook(s) posthook had installed", n)
+	}
 	if p.shadow.SymlinkExists {
 		removed, shadowPath, err := removeShadow(resolvePosthookBinaryPath())
 		switch {

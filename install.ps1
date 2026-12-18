@@ -309,6 +309,9 @@
             $syncMode = $null
             $syncModeKept = $true
         }
+        # Only spaces is not set at all. posthook would read it as its
+        # default, full, and write that.
+        if ($syncMode -and ($syncMode.Trim() -eq '')) { $syncMode = $null }
         $endpoint = $env:POSTHOOK_CLOUD_ENDPOINT
         if (-not $endpoint) { $endpoint = $defaultEndpoint }
 

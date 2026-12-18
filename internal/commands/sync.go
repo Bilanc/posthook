@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/bilanc/posthook/internal/config"
+	"github.com/bilanc/posthook/internal/logx"
 	"github.com/bilanc/posthook/internal/service"
 	"github.com/bilanc/posthook/internal/spool"
 	"github.com/bilanc/posthook/internal/store"
@@ -22,6 +24,7 @@ import (
 func newSyncCmd() *cobra.Command {
 	var (
 		loop        bool
+		asService   bool
 		status      bool
 		preview     bool
 		setEndpoint string
@@ -61,12 +64,17 @@ ever tighten a machine, never widen it.
 				return runSyncPreview()
 			}
 			if loop {
-				return runSyncLoop()
+				return runSyncLoop(asService)
 			}
 			return runSyncOnce()
 		},
 	}
 	cmd.Flags().BoolVar(&loop, "loop", false, "Flush in a loop on the configured interval (foreground)")
+	// How posthook starts the loop for the background sync service on
+	// Windows. Not for typing: the loop ends at once if no service is
+	// installed.
+	cmd.Flags().BoolVar(&asService, "service", false, "With --loop: run as the background sync service")
+	_ = cmd.Flags().MarkHidden("service")
 	cmd.Flags().BoolVar(&status, "status", false, "Print sync_state and pending row counts")
 	cmd.Flags().StringVar(&setEndpoint, "set-endpoint", "", "Write cloud endpoint URL to ~/.posthook/config.json")
 	cmd.Flags().StringVar(&setToken, "set-token", "", "Write cloud install token to ~/.posthook/config.json")
@@ -175,13 +183,17 @@ func flushOnce() error {
 	return nil
 }
 
-func runSyncLoop() error {
+func runSyncLoop(asService bool) error {
 	// On Windows there is one loop at a time, and it says which process it
 	// is (service.HoldLoop): that is how the background sync service is kept
 	// to one instance there, and how it is found again to be stopped.
-	release, err := service.HoldLoop()
+	release, err := service.HoldLoop(asService)
 	if errors.Is(err, service.ErrLoopRunning) {
 		fmt.Printf("sync loop: one is already running (%s) — nothing to start\n", service.Status())
+		return nil
+	}
+	if errors.Is(err, service.ErrNotInstalled) {
+		fmt.Println("sync loop: the background sync service was uninstalled — not starting")
 		return nil
 	}
 	if err != nil {
@@ -481,6 +493,11 @@ func runSyncConfigure(endpoint, token, enabled, syncMode string) error {
 	// Validate before touching the file: a privacy setting must never be
 	// half-applied or silently coerced.
 	if syncMode != "" {
+		// Blank is not a mode. Read as one it would be the default, full,
+		// and a variable that holds only spaces would widen the machine.
+		if strings.TrimSpace(syncMode) == "" {
+			return fmt.Errorf("--set-sync-mode needs a mode: %s or %s", config.SyncModeFull, config.SyncModeMetadataOnly)
+		}
 		mode, err := config.NormalizeSyncMode(syncMode)
 		if err != nil {
 			return err
@@ -494,6 +511,7 @@ func runSyncConfigure(endpoint, token, enabled, syncMode string) error {
 	if err != nil {
 		return err
 	}
+	before := disk.Cloud
 	if endpoint != "" {
 		disk.Cloud.Endpoint = endpoint
 	}
@@ -514,6 +532,14 @@ func runSyncConfigure(endpoint, token, enabled, syncMode string) error {
 	}
 	if err := config.Save(disk); err != nil {
 		return err
+	}
+	// Where posthook runs the sync loop itself (Windows), a loop that is
+	// running is replaced, so that it follows what was just set. Elsewhere
+	// the daemon reads the file again before its next flush.
+	if disk.Cloud != before {
+		if err := service.Reload(); err != nil {
+			logx.Warnf("could not restart the background sync service: %v — restart it with: posthook service restart", err)
+		}
 	}
 	fmt.Printf("wrote %s\n", config.Path())
 	fmt.Printf("  enabled:   %v\n", disk.Cloud.Enabled)

@@ -158,7 +158,9 @@ if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
 		}
 		// However the variable is spelled: it is read the way posthook reads
 		// it, with spaces and capitals forgiven.
-		for _, exported := range []string{"full", " Full "} {
+		// Only spaces is not a mode at all, and must not be written as the
+		// default, full, either.
+		for _, exported := range []string{"full", " Full ", "   "} {
 			out, code := run(t, m.env(append(team, "POSTHOOK_CLOUD_SYNC_MODE="+exported)...), m.bin, "update", "--version", version)
 			if code != 0 {
 				t.Fatalf("`posthook update` with POSTHOOK_CLOUD_SYNC_MODE=%q exited with %d:\n%s", exported, code, out)
@@ -167,7 +169,7 @@ if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
 				t.Fatalf("`posthook update` with POSTHOOK_CLOUD_SYNC_MODE=%q exported left the sync mode %s, was metadata_only\nupdate output:\n%s",
 					exported, got, out)
 			}
-			if !strings.Contains(out, "posthook sync --set-sync-mode full") {
+			if strings.TrimSpace(exported) != "" && !strings.Contains(out, "posthook sync --set-sync-mode full") {
 				t.Errorf("the installer left the mode alone and did not say how to change it:\n%s", out)
 			}
 		}
