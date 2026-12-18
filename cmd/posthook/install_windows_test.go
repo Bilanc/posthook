@@ -147,6 +147,12 @@ func TestWindowsInstaller(t *testing.T) {
 			}
 		}
 
+		// A copy the user made by hand, with a name close to the ones posthook
+		// gives a binary it moved aside. It is theirs: neither the update nor
+		// the uninstall may delete it.
+		backup := "posthook.exe.old-manual"
+		writeFile(t, filepath.Join(binDir, backup), []byte("the user's own copy"))
+
 		// Something of posthook's has to be running while the binary under it
 		// is replaced. On a real machine that is the spool worker: a hook
 		// starts it, and it stays for two minutes after the last event.
@@ -168,14 +174,17 @@ func TestWindowsInstaller(t *testing.T) {
 		// The worker still runs the 0.0.1 binary, so Windows cannot have
 		// deleted it: it is there under the name it was moved aside to. If it
 		// is not, this test is no longer replacing a binary that is in use.
-		if aside := filesStarting(binDir, "posthook.exe.old-"); len(aside) == 0 {
+		if aside := filesStarting(binDir, "posthook.exe.old-", backup); len(aside) == 0 {
 			t.Errorf("a worker runs the old binary, and the update left no binary moved aside")
 		}
 		// The worker ends, and what the update left behind to delete the old
 		// binary gets to do it.
 		old.stop()
-		if left := waitUntilGone(binDir, "posthook.exe.old-", 45*time.Second); len(left) > 0 {
+		if left := waitUntilGone(binDir, "posthook.exe.old-", 45*time.Second, backup); len(left) > 0 {
 			t.Errorf("binaries moved aside by the update are still there: %v", left)
+		}
+		if _, err := os.Stat(filepath.Join(binDir, backup)); err != nil {
+			t.Errorf("the update deleted a file of the user's that posthook did not make: %v", err)
 		}
 
 		// An uninstall on a machine where an agent was used a moment ago: a
@@ -190,8 +199,11 @@ func TestWindowsInstaller(t *testing.T) {
 		if !current.endsWithin(15 * time.Second) {
 			t.Errorf("the uninstall left the worker running")
 		}
-		if left := waitUntilGone(binDir, "posthook.exe", 45*time.Second); len(left) > 0 {
+		if left := waitUntilGone(binDir, "posthook.exe", 45*time.Second, backup); len(left) > 0 {
 			t.Errorf("after the uninstall the binary is still there: %v\nuninstall output:\n%s", left, out)
+		}
+		if _, err := os.Stat(filepath.Join(binDir, backup)); err != nil {
+			t.Errorf("the uninstall deleted a file of the user's that posthook did not make: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(home, ".posthook")); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("after the uninstall %s is still there (%v)\nuninstall output:\n%s", filepath.Join(home, ".posthook"), err, out)
@@ -200,6 +212,47 @@ func TestWindowsInstaller(t *testing.T) {
 		if data, _ := os.ReadFile(settings); strings.Contains(strings.ToLower(string(data)), "posthook.exe") {
 			t.Errorf("after the uninstall Claude Code's settings still call posthook.exe:\n%s", data)
 		}
+	})
+
+	t.Run("an update replaces posthook in a folder the user chose", func(t *testing.T) {
+		home := scratchHome(t)
+		custom := filepath.Join(home, "tools", "posthook")
+		exe := filepath.Join(custom, "posthook.exe")
+		out, code := install(t, windowsPowerShell, restricted, home, release,
+			"POSTHOOK_VERSION=0.0.1", "POSTHOOK_NO_MODIFY_PATH=1", "POSTHOOK_INSTALL_DIR="+custom)
+		if code != 0 {
+			t.Fatalf("the installer exited with %d:\n%s", code, out)
+		}
+		if got, _ := run(t, installEnv(home), exe, "version"); !strings.Contains(got, "posthook 0.0.1 ") {
+			t.Fatalf("posthook in the chosen folder reports %q, want version 0.0.1\ninstaller output:\n%s", got, out)
+		}
+
+		// A terminal opened later: POSTHOOK_INSTALL_DIR is no longer set.
+		out, code = run(t, installEnv(home, release, "POSTHOOK_NO_MODIFY_PATH=1"), exe, "update", "--version", "0.0.2")
+		t.Logf("update output:\n%s", out)
+		if code != 0 {
+			t.Fatalf("`posthook update` exited with %d", code)
+		}
+		if got, _ := run(t, installEnv(home), exe, "version"); !strings.Contains(got, "posthook 0.0.2 ") {
+			t.Errorf("after the update the posthook that was run still reports %q, want version 0.0.2", got)
+		}
+		if stray := filepath.Join(home, ".local", "bin", "posthook.exe"); fileExists(stray) {
+			t.Errorf("the update put a second posthook in the default folder: %s", stray)
+		}
+		// The binary the update itself ran from goes a moment after it ends.
+		if left := waitUntilGone(custom, "posthook.exe.old-", 45*time.Second); len(left) > 0 {
+			t.Errorf("binaries moved aside by the update are still there: %v", left)
+		}
+	})
+
+	t.Run("a mirror that is not https is refused", func(t *testing.T) {
+		home := scratchHome(t)
+		out, code := install(t, windowsPowerShell, restricted, home,
+			"POSTHOOK_RELEASE_BASE_URL=http://mirror.example.com/posthook", "POSTHOOK_VERSION=0.0.1", "POSTHOOK_NO_MODIFY_PATH=1")
+		if code != 1 || !strings.Contains(out, "must be an https:// address") {
+			t.Errorf("exit code %d, want 1 and a line that the address must be https:\n%s", code, out)
+		}
+		assertNothingInstalled(t, home)
 	})
 
 	t.Run("PowerShell 7", func(t *testing.T) {
@@ -493,24 +546,37 @@ func (w *worker) stop() {
 }
 
 // filesStarting lists the files in dir whose name starts with prefix,
-// whatever the case of the letters.
-func filesStarting(dir, prefix string) []string {
+// whatever the case of the letters, leaving out the ones named in except.
+func filesStarting(dir, prefix string, except ...string) []string {
 	var names []string
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if strings.HasPrefix(strings.ToLower(e.Name()), prefix) {
+		if !strings.HasPrefix(strings.ToLower(e.Name()), prefix) {
+			continue
+		}
+		excepted := false
+		for _, name := range except {
+			excepted = excepted || strings.EqualFold(e.Name(), name)
+		}
+		if !excepted {
 			names = append(names, e.Name())
 		}
 	}
 	return names
 }
 
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 // waitUntilGone waits for dir to hold no file whose name starts with prefix,
-// and returns the ones still there when the wait is over.
-func waitUntilGone(dir, prefix string, wait time.Duration) []string {
+// other than the ones named in except, and returns the ones still there when
+// the wait is over.
+func waitUntilGone(dir, prefix string, wait time.Duration, except ...string) []string {
 	deadline := time.Now().Add(wait)
 	for {
-		left := filesStarting(dir, prefix)
+		left := filesStarting(dir, prefix, except...)
 		if len(left) == 0 || time.Now().After(deadline) {
 			return left
 		}

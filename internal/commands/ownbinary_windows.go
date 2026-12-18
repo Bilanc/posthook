@@ -22,33 +22,40 @@ func removeOwnBinary(path string) (afterExit bool, err error) {
 	if !plainFileName(base) {
 		return false, fmt.Errorf("%s cannot be removed while it runs; delete it by hand", path)
 	}
-	patterns := []string{base + oldBinaryMark + "*"}
 	aside := fmt.Sprintf("%s%s%d", path, oldBinaryMark, os.Getpid())
+	names := []string{filepath.Base(aside)}
 	if err := os.Rename(path, aside); err != nil {
-		// Still under its own name, so that is deleted too.
-		patterns = append(patterns, base)
+		// Still under its own name, so that is what has to go.
+		names = []string{base}
 	}
-	return true, removeAfterExit(filepath.Dir(path), patterns)
+	// And any binary an update moved aside earlier that something was still
+	// running from then.
+	for _, old := range oldBinaries(path) {
+		if name := filepath.Base(old); !strings.EqualFold(name, names[0]) {
+			names = append(names, name)
+		}
+	}
+	return true, removeAfterExit(filepath.Dir(path), names)
 }
 
 // sweepOldBinaries deletes the binaries that install.ps1 moved aside from
 // path. After `posthook update` one of them is this very process, which only
 // goes once it has ended.
 func sweepOldBinaries(path string) {
-	left := false
+	var left []string
 	for _, old := range oldBinaries(path) {
 		if os.Remove(old) != nil {
-			left = true
+			left = append(left, filepath.Base(old))
 		}
 	}
-	if left && plainFileName(filepath.Base(path)) {
-		_ = removeAfterExit(filepath.Dir(path), []string{filepath.Base(path) + oldBinaryMark + "*"})
+	if len(left) > 0 {
+		_ = removeAfterExit(filepath.Dir(path), left)
 	}
 }
 
 // removeAfterExit starts a hidden cmd.exe in dir that outlives this process
-// and deletes the files matching patterns there (see afterExitScript).
-func removeAfterExit(dir string, patterns []string) error {
+// and deletes the files called names there (see afterExitScript).
+func removeAfterExit(dir string, names []string) error {
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		return err
@@ -59,7 +66,7 @@ func removeAfterExit(dir string, patterns []string) error {
 	if strings.ContainsAny(ping, " %&^()\"") {
 		ping = "ping"
 	}
-	script, err := afterExitScript(ping, patterns)
+	script, err := afterExitScript(ping, names)
 	if err != nil {
 		return err
 	}

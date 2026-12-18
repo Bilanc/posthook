@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/bilanc/posthook/internal/paths"
 	"github.com/spf13/cobra"
 )
 
@@ -107,16 +108,63 @@ func runUpdateWindows(pinVersion string) error {
 	if pinVersion != "" {
 		ps.Env = append(ps.Env, "POSTHOOK_VERSION="+pinVersion)
 	}
+	exe, exeErr := os.Executable()
+	if exeErr == nil {
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = real
+		}
+		// The installer only knows the folder a user chose from
+		// POSTHOOK_INSTALL_DIR, and a later terminal no longer has that. An
+		// update is of the posthook that is running, wherever it is.
+		if dir := installDirForUpdate(exe, os.Getenv("POSTHOOK_INSTALL_DIR"), defaultInstallDir(), os.TempDir()); dir != "" {
+			fmt.Printf("Installing into %s, where this posthook runs from\n", dir)
+			ps.Env = append(ps.Env, "POSTHOOK_INSTALL_DIR="+dir)
+		}
+	}
 	err := ps.Run()
 	// The installer cannot write over this process's own binary, which is
 	// running, so it moved it aside. It goes once this process has ended.
-	if exe, exeErr := os.Executable(); exeErr == nil {
+	if exeErr == nil {
 		sweepOldBinaries(exe)
 	}
 	if err != nil {
 		return fmt.Errorf("update failed: %w", err)
 	}
 	return nil
+}
+
+// defaultInstallDir is where the installers put posthook when nobody names
+// another folder.
+func defaultInstallDir() string {
+	return filepath.Join(paths.Home(), ".local", "bin")
+}
+
+// installDirForUpdate is the folder to name to the installer so that it
+// replaces the posthook at exe, the one that is running, or "" when the
+// installer's own choice is the right one already: the user names a folder
+// now (override), exe is in the default folder, or exe is a developer's
+// build and not an install at all.
+func installDirForUpdate(exe, override, defaultDir, tempDir string) string {
+	if override != "" || scratchBuild(exe, tempDir) {
+		return ""
+	}
+	dir := filepath.Dir(exe)
+	if sameFolder(dir, defaultDir) {
+		return ""
+	}
+	return dir
+}
+
+// sameFolder reports whether a and b are one folder, however each is
+// spelled: Windows has a short and a long form of a name, and does not care
+// about the case of letters.
+func sameFolder(a, b string) bool {
+	if ia, err := os.Stat(a); err == nil {
+		if ib, err := os.Stat(b); err == nil {
+			return os.SameFile(ia, ib)
+		}
+	}
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 
 // findPowerShell is the PowerShell to run the installer in: the Windows

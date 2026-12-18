@@ -59,6 +59,23 @@ func TestWindowsInstallerKeepsToItsRules(t *testing.T) {
 			}
 		}
 	}
+
+	// What the script has to keep doing, each by the text that does it.
+	required := []struct{ text, why string }{
+		{`-notmatch '^posthook\.exe\.old-([0-9a-f]{8}|[0-9]+)$'`,
+			"only a binary that posthook moved aside itself is deleted: the names oldBinaryTag accepts in internal/commands/ownbinary.go"},
+		{`-notmatch '^https://'`,
+			"release files are only fetched over https, or from this machine"},
+	}
+	for _, r := range required {
+		found := false
+		for _, line := range code {
+			found = found || strings.Contains(line, r.text)
+		}
+		if !found {
+			t.Errorf("install.ps1 no longer has %q: %s", r.text, r.why)
+		}
+	}
 }
 
 // The installer asks for a release file by a name the release build has to

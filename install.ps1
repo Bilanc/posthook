@@ -28,7 +28,8 @@
 #   POSTHOOK_INSTALL_DIR      where to put posthook.exe (default %USERPROFILE%\.local\bin)
 #   POSTHOOK_NO_MODIFY_PATH   set to 1 to leave your user PATH alone
 #   POSTHOOK_RELEASE_BASE_URL fetch the release files from here instead of
-#                             GitHub (a mirror, or a test)
+#                             GitHub (a mirror, or a test). An https://
+#                             address, or http:// on this machine only.
 #
 # When it ends, $LASTEXITCODE is 0 if posthook was installed and 1 if not. It
 # never calls `exit`, which would close the window it was pasted into. To get
@@ -197,6 +198,10 @@
         New-Item -ItemType Directory -Force -Path $Dir | Out-Null
         $target = Join-Path $Dir 'posthook.exe'
         foreach ($stale in @(Get-ChildItem -LiteralPath $Dir -Filter 'posthook.exe.old-*' -ErrorAction SilentlyContinue)) {
+            # Only what posthook moved aside itself: eight hex digits from
+            # this script, or the process id that `posthook uninstall` uses.
+            # A file somebody named posthook.exe.old-backup is theirs.
+            if ($stale.PSIsContainer -or $stale.Name -notmatch '^posthook\.exe\.old-([0-9a-f]{8}|[0-9]+)$') { continue }
             try { Remove-Item -LiteralPath $stale.FullName -Force } catch { }
         }
         $aside = $null
@@ -302,7 +307,18 @@
         }
         $ver = $ver -replace '^v', '' # archives are named without the leading v
         $base = $env:POSTHOOK_RELEASE_BASE_URL
-        if ($base) { $base = $base.TrimEnd('/') } else { $base = "https://github.com/$repo/releases/download/v$ver" }
+        if ($base) {
+            $base = $base.TrimEnd('/')
+            # checksums.txt comes from the same place as the archive, so it
+            # proves something only over a connection that nobody on the way
+            # can change. Plain http is for a server on this machine, which
+            # is how the tests serve a release.
+            if ($base -notmatch '^https://' -and $base -notmatch '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$)') {
+                throw "POSTHOOK_RELEASE_BASE_URL must be an https:// address (it is $base). Over plain http the download and its checksum could both be replaced on the way."
+            }
+        } else {
+            $base = "https://github.com/$repo/releases/download/v$ver"
+        }
         $asset = "posthook_${ver}_windows_${arch}.zip"
 
         # -----------------------------------------------------------------

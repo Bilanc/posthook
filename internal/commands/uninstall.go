@@ -641,10 +641,16 @@ func deletableBinary() string {
 	if real, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = real
 	}
-	if strings.HasPrefix(exe, os.TempDir()) || strings.Contains(exe, "go-build") {
+	if scratchBuild(exe, os.TempDir()) {
 		return ""
 	}
 	return exe
+}
+
+// scratchBuild reports whether exe is a `go run` / `go build` scratch binary,
+// which lives under the temporary folder and is not an install.
+func scratchBuild(exe, tempDir string) bool {
+	return (tempDir != "" && strings.HasPrefix(exe, tempDir)) || strings.Contains(exe, "go-build")
 }
 
 // removeAllExcept deletes every entry in dir except the named ones.
