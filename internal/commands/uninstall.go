@@ -363,6 +363,11 @@ func (p uninstallPlan) execute() error {
 			}
 		}
 		if p.drainFirst() {
+			// Ingesting an event from a repository posthook has not seen
+			// yet would, on Windows, put the post-commit hook into it, just
+			// before the hooks are taken out of the repositories listed
+			// earlier.
+			ingest.StopTracking()
 			n, err := spool.Drain(ingest.ProcessAgentEnvelope)
 			if err != nil {
 				drainErr = err
@@ -403,6 +408,16 @@ func (p uninstallPlan) execute() error {
 		if n := sweepCopilotRepoHooks(repos); n > 0 {
 			step("removed posthook's Copilot hook file from %d repo(s)", n)
 		}
+	}
+	// What the sweep by repository root cannot reach: a hook installed
+	// through a linked worktree that is gone, in a repository the store
+	// never saw by its own root.
+	removedHooks, keptHooks := installers.RemoveTrackedHooks()
+	if removedHooks > 0 {
+		step("removed %d more post-commit hook(s) posthook had installed", removedHooks)
+	}
+	for _, hookPath := range keptHooks {
+		step("left %s: it has lines that are not posthook's — take posthook's lines out by hand", hookPath)
 	}
 	if p.shadow.SymlinkExists {
 		removed, shadowPath, err := removeShadow(resolvePosthookBinaryPath())

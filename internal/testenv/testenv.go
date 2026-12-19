@@ -89,6 +89,11 @@ func Run(tests func() int) int {
 	os.Unsetenv("COPILOT_HOME")
 	// A `git` that is posthook's shadow passes straight through.
 	os.Setenv("POSTHOOK_BYPASS", "1")
+	// On Windows posthook puts its post-commit hook into a repository an
+	// agent event comes from. In a test the binary that would be named in
+	// that hook is the test binary. A test of this switches it on and names
+	// a binary with POSTHOOK_BIN.
+	os.Setenv("POSTHOOK_AUTO_TRACK", "0")
 
 	return tests()
 }

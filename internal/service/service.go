@@ -7,10 +7,11 @@
 //
 //   - macOS: a launchd user agent at ~/Library/LaunchAgents/<label>.plist
 //   - Linux: a systemd --user unit at ~/.config/systemd/user/<unit>
-//   - Windows: not supported yet; Install and Uninstall say so
+//   - Windows: nothing is registered with the system; posthook starts the
+//     loop itself and its hooks keep it running (ondemand.go says why)
 //
-// install.sh calls Install when a team install key is present. Everything is
-// idempotent — re-running Install reloads the unit in place.
+// install.sh and install.ps1 call Install when a team install key is present.
+// Everything is idempotent — re-running Install reloads the unit in place.
 package service
 
 import (
@@ -29,10 +30,6 @@ import (
 
 // ErrNotInstalled is returned by Restart when no daemon unit exists.
 var ErrNotInstalled = errors.New("no background sync daemon is installed")
-
-// errWindows is what Install and Uninstall return on Windows, which has
-// neither launchd nor systemd.
-var errWindows = errors.New("the background sync service is not supported on Windows yet — run `posthook sync --loop` yourself")
 
 const (
 	// launchdLabel is the launchd job label (reverse-DNS, per convention) and
@@ -61,13 +58,14 @@ func Install() error {
 	if err := os.MkdirAll(paths.PosthookDir(), 0o755); err != nil {
 		return err
 	}
+	if OnDemand() {
+		return installOnDemand()
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		return installLaunchd()
 	case "linux":
 		return installSystemd()
-	case "windows":
-		return errWindows
 	default:
 		return fmt.Errorf(
 			"background sync isn't auto-managed on %s yet — run `posthook sync --loop` yourself (e.g. a cron @reboot job or your init system)",
@@ -77,6 +75,9 @@ func Install() error {
 
 // Installed reports whether a daemon unit exists for this platform.
 func Installed() bool {
+	if OnDemand() {
+		return onDemandInstalled()
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		return fileExists(launchdPlistPath())
@@ -102,13 +103,14 @@ func Restart() error {
 // Uninstall stops the daemon and removes the unit. Safe to call when nothing is
 // installed.
 func Uninstall() error {
+	if OnDemand() {
+		return uninstallOnDemand()
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		return uninstallLaunchd()
 	case "linux":
 		return uninstallSystemd()
-	case "windows":
-		return errWindows
 	default:
 		return nil
 	}
@@ -116,6 +118,9 @@ func Uninstall() error {
 
 // Status returns a one-line human-readable state for `posthook service status`.
 func Status() string {
+	if OnDemand() {
+		return onDemandStatus()
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		if !fileExists(launchdPlistPath()) {

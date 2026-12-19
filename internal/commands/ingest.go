@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bilanc/posthook/internal/ingest"
+	"github.com/bilanc/posthook/internal/service"
 
 	"github.com/spf13/cobra"
 )
@@ -38,7 +39,12 @@ func newIngestCmd() *cobra.Command {
 				// Git commits are low-frequency (once per commit), so they
 				// stay synchronous — no pile-up risk, and the note write wants
 				// to run in the repo.
-				return ingest.GitCommit(repoRoot, sha)
+				err := ingest.GitCommit(repoRoot, sha)
+				// A commit is something new to sync. Where posthook keeps
+				// the sync loop running itself (Windows), start it if it
+				// is not up: the worker does the same for agent events.
+				service.Ensure()
+				return err
 			case agent != "":
 				// Watchdog: never let a hook outlive a few seconds.
 				time.AfterFunc(ingestWatchdog, func() { os.Exit(0) })

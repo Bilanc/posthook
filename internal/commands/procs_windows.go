@@ -59,12 +59,14 @@ var warnNoProcessSearch gosync.Once
 
 // pgrepPIDs cannot find processes by command line on Windows: there is no
 // pgrep, and reading another process's command line takes more than this
-// port does yet. It finds nothing and says so once per run, so that a
-// `posthook sync --loop` someone started by hand is known to be left running.
+// port does yet. It finds nothing and says so once per run. Nothing on
+// Windows depends on it: the worker and the sync loop each hold a lock file
+// with their process id in it (workerPIDs, syncLoopPIDs), so this is only
+// reached for a worker that recorded no id, which no Windows build starts.
 func pgrepPIDs(string) []int {
 	warnNoProcessSearch.Do(func() {
-		logx.Warn("on Windows posthook cannot find its own processes by command line yet; " +
-			"stop a `posthook sync --loop` you started yourself by hand")
+		logx.Warn("on Windows posthook cannot find its own processes by command line; " +
+			"a posthook process that recorded no process id has to be ended by hand")
 	})
 	return nil
 }

@@ -4,9 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bilanc/posthook/internal/service"
 )
 
 // stopGrace is how long a posthook background process (worker, dashboard
@@ -92,5 +95,12 @@ func parseElapsed(s string) (time.Duration, bool) {
 }
 
 // syncLoopPIDs finds this install's resident sync daemon (`posthook sync
-// --loop`), whether launched by launchd / systemd or by hand.
-func syncLoopPIDs() []int { return pgrepPIDs(ownProcessPattern("sync --loop")) }
+// --loop`), whether launched by launchd / systemd or by hand. On Windows a
+// loop cannot be found by its command line; there it holds a lock that names
+// it (service.LoopPIDs), also when someone started it by hand.
+func syncLoopPIDs() []int {
+	if pids := service.LoopPIDs(); len(pids) > 0 || runtime.GOOS == "windows" {
+		return pids
+	}
+	return pgrepPIDs(ownProcessPattern("sync --loop"))
+}

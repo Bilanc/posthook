@@ -407,3 +407,25 @@ func TestSyncLoopTick_RetriesWritingPolicyThenHonoursExplicitFull(t *testing.T) 
 		t.Fatal("explicit --set-sync-mode full did not lift the policy")
 	}
 }
+
+// A --set-sync-mode that holds only spaces is not a mode. Read as one it
+// would be the default, full, and widen a machine set to metadata_only.
+func TestABlankSyncModeIsRefusedAndChangesNothing(t *testing.T) {
+	testenv.SetHome(t, t.TempDir())
+	t.Setenv("POSTHOOK_CLOUD_SYNC_MODE", "")
+	if err := runSyncConfigure("https://example.invalid", "k", "true", config.SyncModeMetadataOnly); err != nil {
+		t.Fatal(err)
+	}
+	for _, blank := range []string{" ", "\t", "   "} {
+		if err := runSyncConfigure("", "", "", blank); err == nil {
+			t.Errorf("runSyncConfigure accepted the sync mode %q", blank)
+		}
+	}
+	disk, err := config.ReadDisk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disk.Cloud.SyncMode != config.SyncModeMetadataOnly {
+		t.Fatalf("after a blank --set-sync-mode the stored mode is %q, was %q", disk.Cloud.SyncMode, config.SyncModeMetadataOnly)
+	}
+}

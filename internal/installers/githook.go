@@ -45,9 +45,16 @@ func hookScriptFor(binaryPath, goos string) string {
 	return "#!/bin/sh\n" +
 		hookMarker + "\n" +
 		"# Captures commit metadata after every successful commit. Safe to fail silently.\n" +
-		bin + ` ingest --kind git-commit --repo-root "$(git rev-parse --show-toplevel)" --sha "$(git rev-parse HEAD)" >/dev/null 2>&1 || true` + "\n" +
-		bin + ` notes configure "$(git rev-parse --show-toplevel)" >/dev/null 2>&1 || true` + "\n"
+		bin + hookIngestTail + "\n" +
+		bin + hookNotesTail + "\n"
 }
+
+// What follows the quoted path of the binary on the two lines of the hook
+// that run something. onlyPosthookHook knows posthook's lines by them.
+const (
+	hookIngestTail = ` ingest --kind git-commit --repo-root "$(git rev-parse --show-toplevel)" --sha "$(git rev-parse HEAD)" >/dev/null 2>&1 || true`
+	hookNotesTail  = ` notes configure "$(git rev-parse --show-toplevel)" >/dev/null 2>&1 || true`
+)
 
 // ConfigureNotesTransport installs posthook's notes fetch refspec on origin
 // and removes the legacy fetch/push refspecs. Returns true iff config was
@@ -110,19 +117,19 @@ func InstallGlobalGitTemplate(binaryPath string) (Result, error) {
 // `posthook track` for existing repos where the global template's auto-install
 // won't kick in.
 func InstallRepoHook(repoPath, binaryPath string) (Result, error) {
-	gitDir := gitx.Run(repoPath, "rev-parse", "--git-dir")
-	if gitDir == "" {
+	// The common git directory, not the worktree's own: git runs a linked
+	// worktree's hooks from the repository it belongs to.
+	hookPath, ok := repoHookPath(repoPath)
+	if !ok {
 		return Result{}, fmt.Errorf("%s does not appear to be a git repo", repoPath)
 	}
-	absGitDir := gitDir
-	if !filepath.IsAbs(absGitDir) {
-		absGitDir = filepath.Join(repoPath, gitDir)
-	}
-	hookPath := filepath.Join(absGitDir, "hooks", "post-commit")
 	hookChanged, err := writeHookFile(hookPath, binaryPath)
 	if err != nil {
 		return Result{}, err
 	}
+	// So that `posthook uninstall` finds it again whatever becomes of the
+	// working tree it was installed through.
+	recordTrackedHook(hookPath)
 	notesChanged, _ := ConfigureNotesTransport(repoPath)
 
 	parts := []string{}
@@ -133,6 +140,9 @@ func InstallRepoHook(repoPath, binaryPath string) (Result, error) {
 	}
 	if notesChanged {
 		parts = append(parts, "notes transport configured")
+	}
+	if hooksPathSet(repoPath) {
+		parts = append(parts, "but core.hooksPath is set for this repo, so git runs the hooks in that directory and not this one")
 	}
 	return Result{
 		Changed: hookChanged || notesChanged,

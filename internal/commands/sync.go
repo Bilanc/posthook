@@ -3,13 +3,17 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/bilanc/posthook/internal/config"
+	"github.com/bilanc/posthook/internal/logx"
+	"github.com/bilanc/posthook/internal/service"
 	"github.com/bilanc/posthook/internal/spool"
 	"github.com/bilanc/posthook/internal/store"
 	pksync "github.com/bilanc/posthook/internal/sync"
@@ -20,6 +24,7 @@ import (
 func newSyncCmd() *cobra.Command {
 	var (
 		loop        bool
+		asService   bool
 		status      bool
 		preview     bool
 		setEndpoint string
@@ -59,12 +64,17 @@ ever tighten a machine, never widen it.
 				return runSyncPreview()
 			}
 			if loop {
-				return runSyncLoop()
+				return runSyncLoop(asService)
 			}
 			return runSyncOnce()
 		},
 	}
 	cmd.Flags().BoolVar(&loop, "loop", false, "Flush in a loop on the configured interval (foreground)")
+	// How posthook starts the loop for the background sync service on
+	// Windows. Not for typing: the loop ends at once if no service is
+	// installed.
+	cmd.Flags().BoolVar(&asService, "service", false, "With --loop: run as the background sync service")
+	_ = cmd.Flags().MarkHidden("service")
 	cmd.Flags().BoolVar(&status, "status", false, "Print sync_state and pending row counts")
 	cmd.Flags().StringVar(&setEndpoint, "set-endpoint", "", "Write cloud endpoint URL to ~/.posthook/config.json")
 	cmd.Flags().StringVar(&setToken, "set-token", "", "Write cloud install token to ~/.posthook/config.json")
@@ -173,7 +183,24 @@ func flushOnce() error {
 	return nil
 }
 
-func runSyncLoop() error {
+func runSyncLoop(asService bool) error {
+	// On Windows there is one loop at a time, and it says which process it
+	// is (service.HoldLoop): that is how the background sync service is kept
+	// to one instance there, and how it is found again to be stopped.
+	release, err := service.HoldLoop(asService)
+	if errors.Is(err, service.ErrLoopRunning) {
+		fmt.Printf("sync loop: one is already running (%s) — nothing to start\n", service.Status())
+		return nil
+	}
+	if errors.Is(err, service.ErrNotInstalled) {
+		fmt.Println("sync loop: the background sync service was uninstalled — not starting")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	db, err := store.Open()
 	if err != nil {
 		return err
@@ -195,7 +222,9 @@ func runSyncLoop() error {
 	// upgrade it would keep flushing the old sync schema — tables added since
 	// (e.g. session_prompts) silently never sync. Watch the binary on disk and
 	// exit non-zero when it changes: launchd (KeepAlive) and systemd
-	// (Restart=on-failure) both relaunch us on the new version.
+	// (Restart=on-failure) both relaunch us on the new version, and on
+	// Windows the installer or the next hook starts the loop again
+	// (service.Ensure).
 	binaryChanged := watchBinary()
 
 	loop := &syncLoopState{db: db}
@@ -207,7 +236,7 @@ func runSyncLoop() error {
 			return nil
 		case <-tick.C:
 			if binaryChanged() {
-				fmt.Println("sync loop: posthook binary was upgraded — exiting so the service supervisor restarts on the new version")
+				fmt.Println("sync loop: posthook binary was upgraded — exiting so the loop is started again on the new version")
 				os.Exit(1)
 			}
 			loop.tick()
@@ -464,6 +493,11 @@ func runSyncConfigure(endpoint, token, enabled, syncMode string) error {
 	// Validate before touching the file: a privacy setting must never be
 	// half-applied or silently coerced.
 	if syncMode != "" {
+		// Blank is not a mode. Read as one it would be the default, full,
+		// and a variable that holds only spaces would widen the machine.
+		if strings.TrimSpace(syncMode) == "" {
+			return fmt.Errorf("--set-sync-mode needs a mode: %s or %s", config.SyncModeFull, config.SyncModeMetadataOnly)
+		}
 		mode, err := config.NormalizeSyncMode(syncMode)
 		if err != nil {
 			return err
@@ -498,12 +532,54 @@ func runSyncConfigure(endpoint, token, enabled, syncMode string) error {
 	if err := config.Save(disk); err != nil {
 		return err
 	}
+	// The sync loop reads the file again before every flush, so what was
+	// just set reaches it by itself, with one exception. Where posthook runs
+	// the loop itself (Windows) the loop keeps the restrictions of the
+	// environment it was started with, the installer starts it with
+	// POSTHOOK_CLOUD_SYNC_MODE set for an organisation on metadata_only, and
+	// that variable goes on deciding whatever the file says. So a loop is
+	// replaced when this command asked for full, whatever the file said
+	// before, and for nothing else: as with a policy the server reported
+	// (syncLoopState), a token, endpoint or on/off edit never lifts a
+	// restriction the running loop has. Only the loop posthook started is
+	// replaced: a `posthook sync --loop` someone runs in a terminal is theirs
+	// (service.Reload).
+	if syncMode == config.SyncModeFull {
+		if err := service.Reload(); err != nil {
+			logx.Warnf("could not restart the background sync service: %v — restart it with: posthook service restart", err)
+		}
+	}
 	fmt.Printf("wrote %s\n", config.Path())
 	fmt.Printf("  enabled:   %v\n", disk.Cloud.Enabled)
 	fmt.Printf("  endpoint:  %s\n", orDash(disk.Cloud.Endpoint))
 	fmt.Printf("  token:     %s\n", maskToken(disk.Cloud.Token))
 	fmt.Printf("  sync mode: %s\n", describeSyncMode(disk.Cloud))
+	if syncMode == config.SyncModeFull {
+		if note := envStillRestricts(); note != "" {
+			fmt.Printf("  note:      %s\n", note)
+		}
+	}
 	return nil
+}
+
+// envStillRestricts is what to tell someone who just set full from a
+// terminal whose POSTHOOK_CLOUD_SYNC_MODE says otherwise: the terminal a team
+// install was run in still has the variable. It holds posthook back whatever
+// the file says, and where posthook runs the sync loop itself the loop this
+// command just started again has it too. Empty when nothing holds back.
+func envStillRestricts() string {
+	v := os.Getenv("POSTHOOK_CLOUD_SYNC_MODE")
+	if strings.TrimSpace(v) == "" {
+		return ""
+	}
+	if mode, err := config.NormalizeSyncMode(v); err == nil && mode == config.SyncModeFull {
+		return ""
+	}
+	held := "posthook started from it"
+	if service.OnDemand() {
+		held += ", background sync included"
+	}
+	return fmt.Sprintf("POSTHOOK_CLOUD_SYNC_MODE=%s is set in this terminal and still holds %s, to that. To send in full, run this again from a new terminal.", strings.TrimSpace(v), held)
 }
 
 func orDash(s string) string {

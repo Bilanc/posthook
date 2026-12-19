@@ -14,14 +14,20 @@
 #   4. If POSTHOOK_API_KEY is set: configure cloud sync.
 #   5. Run `posthook init` (agent hooks and the git template).
 #   6. If POSTHOOK_API_KEY is set: set up the engineer identity (work email),
-#      then install the background sync service. Without a key, restart a
-#      service that is already installed so the new build takes over.
+#      then install the background sync service, which starts syncing at
+#      once. It needs no administrator rights and registers nothing with
+#      Windows: posthook starts `posthook sync --loop` hidden, and its hooks
+#      start it again after a sign-in. Without a key, restart a service that
+#      is already installed so the new build takes over.
 #
 # Environment variables it reads:
 #   POSTHOOK_API_KEY          team ingest key: turns on cloud sync and the service
 #   POSTHOOK_CLOUD_ENDPOINT   ingest base URL (default https://api.bilanc.co)
 #   POSTHOOK_CLOUD_SYNC_MODE  full (default) or metadata_only. metadata_only
 #                             keeps prompts, code and tool output on this machine.
+#                             It can tighten a machine and never widens one:
+#                             "full" leaves a machine that is already set to
+#                             metadata_only as it is.
 #   POSTHOOK_ENGINEER_EMAIL   work email to attribute sessions to (skips the prompt)
 #   POSTHOOK_ENGINEER_NAME    display name to go with the email
 #   POSTHOOK_VERSION          pin a release, e.g. 0.8.1 (default: latest)
@@ -289,7 +295,23 @@
         if (-not $installDir) { $installDir = Join-Path $userHome '.local\bin' }
         $dataDir = Join-Path $userHome '.posthook'
         $apiKey = $env:POSTHOOK_API_KEY
+        # The sync mode this run sets, if any. The installer never widens a
+        # machine: "full" is not written, for the reason install.sh gives.
+        # `posthook update` runs this script with the environment of the
+        # terminal it is typed in, and one that still has the team install's
+        # variables set would otherwise switch a machine that was set to
+        # metadata_only back to sending prompts and code. Widening is done on
+        # purpose, on the machine: posthook sync --set-sync-mode full.
+        # Read the way posthook reads it: spaces and capitals forgiven.
         $syncMode = $env:POSTHOOK_CLOUD_SYNC_MODE
+        $syncModeKept = $false
+        if ($syncMode -and ($syncMode.Trim().ToLowerInvariant() -eq 'full')) {
+            $syncMode = $null
+            $syncModeKept = $true
+        }
+        # Only spaces is not set at all. posthook would read it as its
+        # default, full, and write that.
+        if ($syncMode -and ($syncMode.Trim() -eq '')) { $syncMode = $null }
         $endpoint = $env:POSTHOOK_CLOUD_ENDPOINT
         if (-not $endpoint) { $endpoint = $defaultEndpoint }
 
@@ -403,13 +425,17 @@
         # -----------------------------------------------------------------
         # 4. Configure cloud sync (only with a team key)
         # -----------------------------------------------------------------
-        # (With POSTHOOK_CLOUD_SYNC_MODE set this already happened in step 1,
-        # before the binary swap.)
+        # (With a sync mode to set this already happened in step 1, before
+        # the binary swap.)
         if ($apiKey -and -not $syncMode) {
             Write-Info ''
             Write-Info "Configuring cloud sync -> $endpoint"
             Invoke-Program $bin @('sync', '--set-endpoint', $endpoint, '--set-token', $apiKey, '--set-enabled', 'true')
             if ($LASTEXITCODE -ne 0) { throw 'could not write the cloud sync settings' }
+            if ($syncModeKept) {
+                Write-Info 'Sync mode: left as it is on this machine (full, unless it was set to metadata_only).'
+                Write-Info '  To widen it on purpose: posthook sync --set-sync-mode full'
+            }
         }
 
         # -----------------------------------------------------------------
@@ -435,7 +461,7 @@
             Write-Info 'Installing the background sync service...'
             Invoke-Program $bin @('service', 'install')
             if ($LASTEXITCODE -ne 0) {
-                Write-Warn 'Could not install the background sync service. Sync is configured; start it yourself with: posthook sync --loop'
+                Write-Warn 'Could not install the background sync service. Sync is configured; try again with: posthook service install'
             }
         } else {
             # A reinstall without a key upgrades the binary, but a service from

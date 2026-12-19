@@ -29,6 +29,8 @@ func TestMain(m *testing.M) {
 //	stuck:<file>  an ingest that never finishes: read nothing, and stay up
 //	              for as long as file is there (half a minute at most)
 //	slow          an ingest that takes a moment, then reads the event
+//	args:<dir>    write the arguments it was started with to a file of its
+//	              own in dir, one per line (the post-commit hook's stand-in)
 //
 // It is a program and not a shell script so that the same stand-in runs on
 // Windows, where Node cannot start a #!/bin/sh file.
@@ -66,6 +68,17 @@ func actAsPosthook(mode string) int {
 	case mode == "slow":
 		time.Sleep(300 * time.Millisecond)
 		_, _ = io.Copy(io.Discard, os.Stdin)
+	case strings.HasPrefix(mode, "args:"):
+		file, err := os.CreateTemp(strings.TrimPrefix(mode, "args:"), "args-*.txt")
+		if err != nil {
+			return 1
+		}
+		if _, err := file.WriteString(strings.Join(os.Args[1:], "\n")); err != nil {
+			return 1
+		}
+		if err := file.Close(); err != nil {
+			return 1
+		}
 	default:
 		return 2
 	}
