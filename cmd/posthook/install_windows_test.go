@@ -65,6 +65,16 @@ func TestWindowsInstaller(t *testing.T) {
 	// The cloud endpoint a team install syncs to.
 	cloud := newFakeCloud()
 	mux.Handle("/cloud/", cloud)
+	// Bilanc's API where it serves the team install link, twice: as it is,
+	// and with an installer address that answers 404.
+	orgs := map[string]string{"link-key": "metadata_only", "full-org-key": "full"}
+	mux.Handle("/api/posthook/install.ps1", installLink{orgs: orgs, installer: "/install.ps1"})
+	mux.Handle("/api-without-installer/posthook/install.ps1", installLink{orgs: orgs, installer: "/no-such-installer.ps1"})
+	// A proxy's block page: an answer that is not the installer.
+	mux.HandleFunc("/blocked/posthook/install.ps1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><body>This address is blocked by your organisation.</body></html>\n"))
+	})
 	mux.Handle("/", http.FileServer(http.Dir(dist)))
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -532,44 +542,102 @@ func TestWindowsInstaller(t *testing.T) {
 		}
 	})
 
+	// The team install link for Windows. An engineer pastes one command with
+	// the link in it. What Bilanc's API answers sets the key, where to send
+	// and the organisation's sync mode, and runs the installer. None of the
+	// three is in the environment here: the link has to bring them.
+	t.Run("the install link, pasted into PowerShell", func(t *testing.T) {
+		type shell struct {
+			name, exe string
+			args      []string
+		}
+		shells := []shell{{"Windows PowerShell", windowsPowerShell, restricted}}
+		if pwsh, err := exec.LookPath("pwsh.exe"); err == nil {
+			shells = append(shells, shell{"PowerShell 7", pwsh, nil})
+		}
+		for _, sh := range shells {
+			t.Run(sh.name, func(t *testing.T) {
+				home := scratchHome(t)
+				exe := filepath.Join(home, ".local", "bin", "posthook.exe")
+				env := installEnv(home)
+				posthook := func(args ...string) (string, int) { return run(t, env, exe, args...) }
+				t.Cleanup(func() {
+					// The sync loop holds files in the scratch home.
+					if _, err := os.Stat(exe); err == nil {
+						posthook("service", "uninstall")
+					}
+				})
+				link := server.URL + "/api/posthook/install.ps1?apiKey=link-key"
+				args := append([]string{"-NoLogo", "-NoProfile"}, sh.args...)
+				args = append(args, "-Command", "irm '"+link+"' | iex; exit $LASTEXITCODE")
+				out, code := run(t, installEnv(home, release, "POSTHOOK_VERSION=0.0.2", "POSTHOOK_NO_MODIFY_PATH=1",
+					"POSTHOOK_ENGINEER_EMAIL=dev@example.com"), sh.exe, args...)
+				t.Logf("output of the install link:\n%s", out)
+				if code != 0 {
+					t.Fatalf("the install link exited with %d", code)
+				}
+				config, err := os.ReadFile(filepath.Join(home, ".posthook", "config.json"))
+				if err != nil {
+					t.Fatalf("no config after the install link: %v", err)
+				}
+				for _, want := range []string{"link-key", server.URL + "/cloud", `"metadata_only"`, "dev@example.com"} {
+					if !strings.Contains(string(config), want) {
+						t.Errorf("config.json has no %s after the install link:\n%s", want, config)
+					}
+				}
+				if pid := loopPID(t, posthook); pid == 0 {
+					t.Errorf("after the install link no sync loop is running; sync.log:\n%s",
+						readOrNote(filepath.Join(home, ".posthook", "sync.log")))
+				}
+			})
+		}
+	})
+
 	// A device management tool (Intune, or anything that runs PowerShell in
 	// the user's session) does not paste a command: it runs a script file,
-	// and reads the exit code to mark the device as done or failed.
+	// and reads the exit code to mark the device as done or failed. The
+	// script downloads the install link and runs what comes back.
 	t.Run("the script a device management tool runs, as a file", func(t *testing.T) {
 		rollout := func(t *testing.T, home, script string) (string, int) {
 			t.Helper()
 			file := filepath.Join(t.TempDir(), "install-posthook.ps1")
 			writeFile(t, file, []byte(script))
-			env := installEnv(home, release, "POSTHOOK_VERSION=0.0.2", "POSTHOOK_NO_MODIFY_PATH=1",
-				"POSTHOOK_CLOUD_ENDPOINT="+server.URL+"/cloud")
+			// No key, no endpoint and no sync mode: the link brings them.
+			env := installEnv(home, release, "POSTHOOK_VERSION=0.0.2", "POSTHOOK_NO_MODIFY_PATH=1")
 			return run(t, env, windowsPowerShell, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file)
 		}
-		fill := func(script, url, email, syncMode string) string {
-			for old, new := range map[string]string{
-				"https://raw.githubusercontent.com/Bilanc/posthook/main/install.ps1": url,
-				"$EngineerEmail = ''": "$EngineerEmail = '" + email + "'",
-				"$SyncMode      = ''": "$SyncMode      = '" + syncMode + "'",
-				"<team-key>":          "test-key",
+		// fill puts this test's stand-in for Bilanc's API, a team key and an
+		// email where the script in the docs has places for them.
+		fill := func(t *testing.T, api, key, email string) string {
+			t.Helper()
+			script := rolloutScript
+			for _, change := range [][2]string{
+				{"https://api.bilanc.co/posthook/", api + "/posthook/"},
+				{"<team-key>", key},
+				{"$EngineerEmail = ''", "$EngineerEmail = '" + email + "'"},
 			} {
-				if !strings.Contains(script, old) {
-					t.Fatalf("the rollout script has no %q to fill in", old)
+				if !strings.Contains(script, change[0]) {
+					t.Fatalf("the rollout script has no %q to fill in", change[0])
 				}
-				script = strings.Replace(script, old, new, 1)
+				script = strings.Replace(script, change[0], change[1], 1)
 			}
 			return script
 		}
-
-		t.Run("it installs, with the sync mode and the email it was given", func(t *testing.T) {
+		// installed runs the script, which has to succeed, and returns the
+		// config it left and a way to run the posthook it installed.
+		installed := func(t *testing.T, script string) (string, func(...string) (string, int)) {
+			t.Helper()
 			home := scratchHome(t)
 			exe := filepath.Join(home, ".local", "bin", "posthook.exe")
 			env := installEnv(home)
+			posthook := func(args ...string) (string, int) { return run(t, env, exe, args...) }
 			t.Cleanup(func() {
 				// The sync loop holds files in the scratch home.
 				if _, err := os.Stat(exe); err == nil {
-					run(t, env, exe, "service", "uninstall")
+					posthook("service", "uninstall")
 				}
 			})
-			out, code := rollout(t, home, fill(rolloutScript, scriptURL, "mdm@example.com", "metadata_only"))
+			out, code := rollout(t, home, script)
 			t.Logf("rollout script output:\n%s", out)
 			if code != 0 {
 				t.Fatalf("the rollout script exited with %d", code)
@@ -578,82 +646,171 @@ func TestWindowsInstaller(t *testing.T) {
 			if err != nil {
 				t.Fatalf("no config after the rollout script: %v", err)
 			}
-			for _, want := range []string{"test-key", `"metadata_only"`, "mdm@example.com"} {
-				if !strings.Contains(string(config), want) {
+			return string(config), posthook
+		}
+
+		t.Run("it installs, with the organisation's sync mode and the email it was given", func(t *testing.T) {
+			config, posthook := installed(t, fill(t, server.URL+"/api", "link-key", "mdm@example.com"))
+			for _, want := range []string{"link-key", server.URL + "/cloud", `"metadata_only"`, "mdm@example.com"} {
+				if !strings.Contains(config, want) {
 					t.Errorf("config.json has no %s after the rollout script:\n%s", want, config)
 				}
 			}
-			if pid := loopPID(t, func(args ...string) (string, int) { return run(t, env, exe, args...) }); pid == 0 {
+			if pid := loopPID(t, posthook); pid == 0 {
 				t.Errorf("after the rollout script no sync loop is running")
 			}
 		})
 
-		t.Run("a download that fails is an exit code the tool can see", func(t *testing.T) {
-			home := scratchHome(t)
+		t.Run("an organisation on full gets no sync mode from the link", func(t *testing.T) {
+			config, _ := installed(t, fill(t, server.URL+"/api", "full-org-key", "mdm@example.com"))
+			if !strings.Contains(config, "full-org-key") || strings.Contains(config, "metadata_only") {
+				t.Errorf("config.json after the rollout script, for an organisation on full:\n%s", config)
+			}
+		})
+
+		// The docs give this line for an organisation that wants its machines
+		// on metadata only whatever its setting in Bilanc says on the day.
+		t.Run("a line in front of the script holds the machine to metadata only", func(t *testing.T) {
+			script := "$env:POSTHOOK_CLOUD_SYNC_MODE = 'metadata_only'\n" + fill(t, server.URL+"/api", "full-org-key", "mdm@example.com")
+			config, _ := installed(t, script)
+			if !strings.Contains(config, `"metadata_only"`) {
+				t.Errorf("config.json is not on metadata only after the rollout script with the line in front:\n%s", config)
+			}
+		})
+
+		// What must not install, and must not be reported as installed.
+		for _, failure := range []struct{ name, api, key, email string }{
 			// No email given: the script asks Windows for the account's
 			// sign-in name, which this machine may not have. That must not
 			// be what decides the exit code.
-			out, code := rollout(t, home, fill(rolloutScript, server.URL+"/no-such-installer.ps1", "", "full"))
-			t.Logf("rollout script output:\n%s", out)
-			if code == 0 {
-				t.Errorf("the rollout script exited with 0 though the installer could not be downloaded")
-			}
-			assertNothingInstalled(t, home)
-		})
-
-		// Windows has no install link that carries the organisation's sync
-		// mode, so the script has to be told. Left as it comes, it must not
-		// install a machine that would send its first batch in full.
-		t.Run("with no sync mode filled in it installs nothing", func(t *testing.T) {
-			for _, mode := range []string{"", "metadata"} {
+			{"a link that does not answer", server.URL + "/no-such-api", "link-key", ""},
+			{"a key that was revoked", server.URL + "/api", "revoked-key", "mdm@example.com"},
+			{"an installer that cannot be downloaded", server.URL + "/api-without-installer", "link-key", "mdm@example.com"},
+			{"an answer that is not the installer", server.URL + "/blocked", "link-key", "mdm@example.com"},
+		} {
+			t.Run(failure.name+" is an exit code the tool can see", func(t *testing.T) {
 				home := scratchHome(t)
-				out, code := rollout(t, home, fill(rolloutScript, scriptURL, "mdm@example.com", mode))
-				t.Logf("rollout script output with $SyncMode = %q:\n%s", mode, out)
+				out, code := rollout(t, home, fill(t, failure.api, failure.key, failure.email))
+				t.Logf("rollout script output:\n%s", out)
 				if code == 0 {
-					t.Errorf("the rollout script exited with 0 with $SyncMode = %q", mode)
-				}
-				if !strings.Contains(out, "$SyncMode") {
-					t.Errorf("the rollout script does not say that $SyncMode has to be set:\n%s", out)
+					t.Errorf("the rollout script exited with 0")
 				}
 				assertNothingInstalled(t, home)
-			}
-		})
+			})
+		}
 	})
+
+	// The link is how a machine gets its organisation's sync mode. Nothing
+	// installed through it for an organisation on metadata only may have
+	// sent a batch in full.
+	for _, req := range cloud.all() {
+		if strings.Contains(req.auth, "link-key") && req.mode != "metadata_only" {
+			t.Errorf("a batch with the key of an organisation on metadata only arrived with sync mode %q", req.mode)
+		}
+	}
 }
 
 // rolloutScript is the script the MDM page of the docs gives for native
 // Windows (Bilanc/docs, posthook/mdm-deployment.mdx, the Windows tab). Keep
 // the two the same: this is the only place it is run.
-const rolloutScript = `$TeamKey       = '<team-key>'
-$SyncMode      = ''   # 'full' or 'metadata_only': your organisation's choice under Data sent to Bilanc
+const rolloutScript = `$InstallUrl    = 'https://api.bilanc.co/posthook/install.ps1?apiKey=<team-key>'
 $EngineerEmail = ''   # leave empty to use the signed-in account's UPN
-
-if ($SyncMode -ne 'full' -and $SyncMode -ne 'metadata_only') {
-    Write-Output 'Set $SyncMode to full or metadata_only before running this script. Nothing was installed.'
-    exit 1
-}
 
 if (-not $EngineerEmail) {
     $upn = whoami /upn 2>$null
     if ($LASTEXITCODE -eq 0) { $EngineerEmail = "$upn".Trim() }
 }
-
-$env:POSTHOOK_API_KEY = $TeamKey
-$env:POSTHOOK_CLOUD_SYNC_MODE = $SyncMode
 if ($EngineerEmail) { $env:POSTHOOK_ENGINEER_EMAIL = $EngineerEmail }
 
-# Windows PowerShell on an older Windows 10 does not offer TLS 1.2 by itself, and GitHub accepts nothing older.
+# Windows PowerShell on an older Windows 10 does not offer TLS 1.2 by itself.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # Download first, then run, so a failed download fails the script.
 try {
-    $installer = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/Bilanc/posthook/main/install.ps1'
+    $installer = Invoke-RestMethod -Uri $InstallUrl
 } catch {
     Write-Output "Could not download the posthook installer: $_"
     exit 1
 }
+# The installer sets this to 0 once posthook is installed.
+$global:LASTEXITCODE = 1
 Invoke-Expression $installer
 exit $LASTEXITCODE
+`
+
+// installLink stands in for Bilanc's API where it serves the team install
+// link for Windows, GET /posthook/install.ps1?apiKey=<team key>. orgs is the
+// sync mode of the organisation each key belongs to; any other key is
+// answered as the API answers one it does not know. installer is the path of
+// install.ps1 on this server.
+type installLink struct {
+	orgs      map[string]string
+	installer string
+}
+
+func (l installLink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	key := r.URL.Query().Get("apiKey")
+	mode, known := l.orgs[key]
+	if !known {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"detail":"Invalid organization API key"}`))
+		return
+	}
+	syncModeLines := ""
+	if mode != "full" {
+		syncModeLines = strings.ReplaceAll(linkBootstrapSyncMode, "{sync_mode}", mode)
+	}
+	here := "http://" + r.Host
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(strings.NewReplacer(
+		"{key}", key,
+		"{endpoint}", here+"/cloud",
+		"{sync_mode_lines}", syncModeLines,
+		"{installer}", here+l.installer,
+	).Replace(linkBootstrap)))
+}
+
+// linkBootstrap is what the API answers an install link with, as it writes
+// it (bilanc-teams-fastapi, routes/posthook.py,
+// get_posthook_powershell_install_script), with a name in braces where the
+// API puts a value. Keep the two the same: this is the only place those
+// lines are run on Windows, and the only place they are run together with
+// install.ps1.
+const linkBootstrap = `# posthook team installer for Windows - generated by Bilanc for your team.
+# Installs the posthook CLI, wires up your AI coding agents and git, and starts
+# syncing this machine's AI-usage data to your team dashboard.
+& {
+    $env:POSTHOOK_API_KEY = '{key}'
+    $env:POSTHOOK_CLOUD_ENDPOINT = '{endpoint}'
+{sync_mode_lines}    $posthookInstallerUrl = '{installer}'
+    # The installer ends with $LASTEXITCODE at 0 if posthook was installed and
+    # at 1 if not. It starts at 1 here, so that a run which never gets as far
+    # as the installer does not pass on an earlier program's 0.
+    $global:LASTEXITCODE = 1
+    # Windows PowerShell on an older Windows 10 does not offer TLS 1.2 by
+    # itself, and GitHub accepts nothing older. Where this cannot be set, the
+    # download says what is wrong, or the installer does.
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch { }
+    try {
+        $posthookInstaller = Invoke-RestMethod -Uri $posthookInstallerUrl -UseBasicParsing
+        if (-not $posthookInstaller) { throw 'the download was empty' }
+    } catch {
+        Write-Host "error: could not download the posthook installer from ${posthookInstallerUrl}: $($_.Exception.Message)" -ForegroundColor Red
+        return
+    }
+    Invoke-Expression $posthookInstaller
+}
+`
+
+// linkBootstrapSyncMode is what the API adds for an organisation that is not
+// on full.
+const linkBootstrapSyncMode = `    # Your team's sync policy: metadata only. Prompts, code and tool output
+    # never leave this machine; sessions, tokens, turns and file paths do.
+    $env:POSTHOOK_CLOUD_SYNC_MODE = '{sync_mode}'
 `
 
 // scratchHome is a home folder for one install. It is removed with some
